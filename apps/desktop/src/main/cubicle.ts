@@ -1,35 +1,30 @@
-// Cubicle boxes through Connect Cubicle (docs/providers/cubicle-connect.md): the person
-// approves Ateam for one organization in the browser, and Ateam gets its own key. Ateam
-// then acts as its own account in that organization (ORG/ateam-xxxxxx), never as the
-// person. The key stays in this process, encrypted at rest; the renderer only sees
-// CubicleStatus. The CLI is used only for what has no HTTP route: the WireGuard tunnel
-// (cubicle-tunnel.ts) and the pinned SSH configuration, both driven by the same key.
+// Cubicle device approval and SDK lifecycle calls stay in the Electron main process.
 import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, openAsBlob, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
+import { Cubicle as CubicleSDK, CubicleApiError as SDKError } from "@cubicle-hq/sdk";
 import { type CreateBoxSpec, CUBICLE_BOX_NAME, type CubicleStatus } from "../shared/host";
 import type { CubicleCredential, ProviderSecrets } from "./box-setup";
+import { projectGoldens } from "./cubicle-project-golden";
 import { createTunnel, repairTunnelHelper, type Tunnel } from "./cubicle-tunnel";
 
-/** Production by default; staging remains available through ATEAM_CUBICLE_API_URL. */
+/** Staging by default; other controllers are available through ATEAM_CUBICLE_API_URL. */
 export const CUBICLE_STAGING_API = "https://controller-staging.tailc41a49.ts.net";
 export const CUBICLE_PRODUCTION_API = "https://api.cubicle.sh";
 export const cubicleApi = (): string =>
-	(process.env.ATEAM_CUBICLE_API_URL || CUBICLE_PRODUCTION_API).replace(/\/+$/, "");
+	(process.env.ATEAM_CUBICLE_API_URL || CUBICLE_STAGING_API).replace(/\/+$/, "");
 
 export const CUBICLE_TASK_SCOPE = [
 	"boxes:read",
-	"boxes:create",
-	"boxes:power",
-	"boxes:snapshot",
+	"boxes:write",
+	"boxes:exec",
 	// A task's Box lives as long as its worktree, and a Box whose setup failed is removed.
 	"boxes:delete",
-	"ssh",
-	"connect",
+	"boxes:connect",
 ];
 
 const exec = promisify(execFile);
@@ -76,7 +71,7 @@ export function provisioningFailure(
 	if (removed) return new Error(`${message} The unfinished Box ${box} was removed. Try again.`);
 	if (allocated)
 		return new Error(`${message} Box ${box} was retained. Choose Resume setup with the same name.`);
-	if (error instanceof CubicleApiError) {
+	if (error instanceof CubicleApiError || error instanceof SDKError) {
 		if (error.code === "capacity")
 			return new Error(`${message} No box was created. Retry after Cubicle capacity is available.`);
 		if (error.status >= 400 && error.status < 500)
@@ -133,11 +128,7 @@ export interface CubicleBox {
 	id: string;
 	name: string;
 	state: string;
-	privateIp: string | null;
-	ssh: { ready: boolean; reason: string | null };
 }
-
-type Box = CubicleBox;
 
 /** A completed snapshot Ateam may create Boxes from. */
 export interface CubicleSnapshot {
@@ -150,6 +141,7 @@ export interface CubicleSnapshot {
 export interface ProvisionOptions {
 	/** Create the Box from this snapshot instead of the base image. */
 	snapshotId?: string;
+	forkId?: string;
 	/** A Box made for one job: when its setup fails, delete it so a retry starts clean. */
 	disposable?: boolean;
 }
@@ -350,7 +342,14 @@ export function createCubicle(deps: CubicleDeps) {
 		lastMessage = undefined;
 		const existing = stored();
 		const approved = existing?.api === cubicleApi() ? existing.connection.permissions : [];
-		const requestedScope = scope ? [...new Set([...approved, ...scope])] : undefined;
+		const requestedScope = scope
+			? [
+					...new Set([
+						...approved.filter((permission) => CUBICLE_TASK_SCOPE.includes(permission)),
+						...scope,
+					]),
+				]
+			: undefined;
 		const started = await request<{
 			deviceCode: string;
 			userCode: string;
@@ -427,29 +426,35 @@ export function createCubicle(deps: CubicleDeps) {
 		deps.tunnel ?? createTunnel({ cli: cliCall, repair: () => repairTunnelHelper(cli) });
 
 	const orgName = () => connected().connection.org.name;
-	const listBoxes = () => api<Box[]>("GET", `/v1/orgs/${encodeURIComponent(orgName())}/boxes`);
-	async function findBox(name: string): Promise<Box | undefined> {
+
+	let cached:
+		| { token: string; api: string; client: CubicleSDK; prepare: ReturnType<typeof projectGoldens> }
+		| undefined;
+	function session() {
+		const { token, api, connection } = connected();
+		if (!cached || cached.token !== token || cached.api !== api)
+			cached = {
+				token,
+				api,
+				prepare: projectGoldens(),
+				client: new CubicleSDK({
+					apiKey: token,
+					apiUrl: api,
+					org: connection.org.name,
+					fetch: doFetch,
+				}),
+			};
+		return cached;
+	}
+	const sdk = () => session().client;
+	async function listBoxes() {
+		const boxes: CubicleBox[] = [];
+		for await (const box of sdk().boxes.list()) boxes.push(box);
+		return boxes;
+	}
+	async function findBox(name: string) {
 		return (await listBoxes()).find((box) => box.name === name);
 	}
-
-	async function waitForBox(id: string, progress: (stage: string) => void): Promise<Box> {
-		const deadline = Date.now() + 15 * 60_000;
-		let shown = "";
-		while (Date.now() < deadline) {
-			const box = await api<Box>("GET", `/v1/boxes/${encodeURIComponent(id)}`);
-			if (box.state === "failed")
-				throw new Error(`The box failed to start: ${box.ssh.reason ?? "no reason given"}.`);
-			if (box.state === "running" && box.ssh.ready && box.privateIp) return box;
-			const now = `Waiting for the box: ${box.state}${box.ssh.reason ? ` (${box.ssh.reason})` : ""}`;
-			if (now !== shown) {
-				shown = now;
-				progress(now);
-			}
-			await sleep(3000);
-		}
-		throw new Error("The box did not become ready within 15 minutes.");
-	}
-
 	/** Resume a Box that Ateam provisioned, only when a user asks to use it. */
 	async function wakeBox(alias: string): Promise<void> {
 		if (!/^cb-[a-z0-9-]+$/.test(alias)) return;
@@ -464,14 +469,13 @@ export function createCubicle(deps: CubicleDeps) {
 		if (org !== connected().connection.org.name)
 			throw new Error(`Connect Cubicle to ${org} to open this Box.`);
 
-		const boxes = await api<Box[]>("GET", `/v1/orgs/${encodeURIComponent(org)}/boxes`);
+		const boxes = await listBoxes();
 		const target = boxes.find((candidate) => candidate.name === name);
 		if (!target) throw new Error(`Cubicle could not find ${org}/${name}.`);
-		if (["hibernating", "hibernated", "stopping", "stopped"].includes(target.state)) {
-			await api("POST", `/v1/boxes/${encodeURIComponent(target.id)}/start`);
-		}
-		await waitForBox(target.id, () => {});
+		if (target.state === "paused") await sdk().boxes.start(target.id);
+		const ready = await sdk().boxes.waitUntilReady(target.id);
 		// Waking is a person's action: a dead tunnel helper may be repaired here.
+		if (config.includes(`Host ${alias}\n  HostName ${ready.ssh.host}\n`)) return;
 		await tunnel.ensure({ interactive: true });
 		await reachOverSsh(alias, () => {});
 	}
@@ -491,7 +495,7 @@ export function createCubicle(deps: CubicleDeps) {
 	async function provision(
 		spec: CreateBoxSpec,
 		progress: (stage: string) => void,
-		{ snapshotId, disposable = false }: ProvisionOptions = {},
+		{ snapshotId, forkId, disposable = false }: ProvisionOptions = {},
 	): Promise<string> {
 		const org = connected().connection.org.name;
 		validateCubicleSpec(spec, org);
@@ -500,7 +504,7 @@ export function createCubicle(deps: CubicleDeps) {
 		progress("Checking the Cubicle connection");
 		const me = await api<Me>("GET", "/v1/me");
 		const orgInfo = me.orgs.find((o) => o.name === org);
-		const boxes = await api<Box[]>("GET", `/v1/orgs/${encodeURIComponent(org)}/boxes`);
+		const boxes = await listBoxes();
 		const existing = boxes.find((b) => b.name === spec.name);
 		if (existing && !spec.resume)
 			throw new Error(`${box} already exists. Choose Resume setup to use it, or pick a new name.`);
@@ -508,9 +512,6 @@ export function createCubicle(deps: CubicleDeps) {
 			throw new Error(`${box} does not exist. Switch to Create new box.`);
 		if (!existing && !orgInfo?.boxCreateAllowed)
 			throw new Error(`Box creation is not enabled for the ${org} organization.`);
-		// Before any Box exists: a tunnel that cannot be repaired must not leave one behind.
-		progress("Checking the private network");
-		await tunnel.ensure({ interactive: true, progress });
 		const configPath = join(homedir(), ".ssh/config");
 		const config = existsSync(configPath) ? readFileSync(configPath, "utf8") : "";
 		const marker = `# Ateam Cubicle ${box}`;
@@ -524,48 +525,71 @@ export function createCubicle(deps: CubicleDeps) {
 		}
 		progress("Registering this app's SSH key");
 		const publicKey = readFileSync(`${keyPath}.pub`, "utf8").trim();
-		const keys = await api<{ publicKey?: string; fingerprint: string }[]>("GET", "/v1/keys");
+		const keys = await sdk().sshKeys.list();
 		const fingerprint = await sshFingerprint(`${keyPath}.pub`);
 		if (!keys.some((k) => sameKey(k.publicKey, publicKey) || k.fingerprint === fingerprint)) {
 			try {
-				await api("POST", "/v1/keys", { publicKey });
+				await sdk().sshKeys.add(publicKey);
 			} catch (e) {
 				// Already registered (a race with another attempt) is fine.
 				if (!/already|conflict|exists/i.test(e instanceof Error ? e.message : "")) throw e;
 			}
 		}
 		let allocated = Boolean(existing);
-		let created: Box | undefined;
+		let created: { id: string } | undefined;
 		try {
-			let target: Box;
+			let target: { id: string };
 			if (!existing) {
 				progress("Creating your Cubicle box");
 				const vcpus = Number(spec.size);
-				target = await api<Box>(
-					"POST",
-					`/v1/orgs/${encodeURIComponent(org)}/boxes`,
-					{
-						name: spec.name,
-						vcpus,
-						memoryMiB: vcpus * 2048,
-						diskGiB: 20,
-						start: true,
-						...(snapshotId ? { snapshotId } : {}),
-					},
-					{ "idempotency-key": randomUUID() },
-				);
+				target = forkId
+					? await sdk().boxes.fork(
+							forkId,
+							{
+								name: spec.name,
+								includeMemory: false,
+								labels: { "ateam-project": null, "ateam-engine": null, "ateam-head": null },
+							},
+							{ wait: false },
+						)
+					: await sdk().boxes.create(
+							{
+								name: spec.name,
+								size: vcpus === 2 ? "small" : vcpus === 4 ? "medium" : "large",
+								...(snapshotId ? { snapshotId } : {}),
+							},
+							{ wait: false },
+						);
 				created = target;
 			} else {
 				target = existing;
 				if (existing.state !== "running") {
 					progress("Starting the existing box");
-					await api("POST", `/v1/boxes/${encodeURIComponent(existing.id)}/start`);
+					await sdk().boxes.start(existing.id);
 				}
 			}
 			allocated = true;
-			await waitForBox(target.id, progress);
+			const ready = await sdk().boxes.waitUntilReady(target.id, { timeoutMs: 900_000 });
+			if (ready.ssh.host) {
+				if (
+					!/^[a-z0-9.-]+$/i.test(ready.ssh.host) ||
+					!/^[a-f0-9-]{36}$/i.test(ready.id) ||
+					/["%\r\n\\]/.test(keyPath)
+				)
+					throw new Error("Unsupported Cubicle SSH gateway configuration.");
+				const current = existsSync(configPath) ? readFileSync(configPath, "utf8") : "";
+				const clean = removeCubicleSshConfig(current, box, alias);
+				if (clean.includes(marker))
+					throw new Error("The app's SSH entry was edited. Restore it before resuming setup.");
+				const block = `${marker}\nHost ${alias}\n  HostName ${ready.ssh.host}\n  User ${ready.id}\n  IdentityFile "${keyPath}"\n  IdentitiesOnly yes\n  StrictHostKeyChecking accept-new\n  ControlMaster auto\n  ControlPersist 120\n  ControlPath ~/.ssh/ateam-%C\nHost *\n\n`;
+				writeFileSync(configPath, block + clean, { mode: 0o600 });
+				progress("Connecting through the Cubicle SSH gateway");
+				const { waitForSsh } = await import("./box-setup");
+				await waitForSsh(alias);
+				return alias;
+			}
 			progress("Configuring trusted SSH over the private tunnel");
-			await tunnel.ensure({ progress });
+			await tunnel.ensure({ interactive: true, progress });
 			await cliCall(["ssh-config", box, "--alias", alias, "--identity", keyPath]);
 			// The Cubicle CLI emits IdentityFile without quoting macOS app paths.
 			const managedPath = join(homedir(), ".ssh/cubicle_config");
@@ -584,10 +608,12 @@ export function createCubicle(deps: CubicleDeps) {
 			// retry is a plain retry and nothing lingers in the organization.
 			let removed = false;
 			if (created && disposable) {
-				removed = await api("DELETE", `/v1/boxes/${encodeURIComponent(created.id)}`).then(
-					() => true,
-					() => false,
-				);
+				removed = await sdk()
+					.boxes.delete(created.id)
+					.then(
+						() => true,
+						() => false,
+					);
 				if (removed) await forgetSshEntry(box, alias);
 			}
 			throw provisioningFailure(error, box, allocated, removed);
@@ -614,7 +640,7 @@ export function createCubicle(deps: CubicleDeps) {
 	async function deleteBox(name: string): Promise<void> {
 		const org = orgName();
 		const box = await findBox(name);
-		if (box) await api("DELETE", `/v1/boxes/${encodeURIComponent(box.id)}`);
+		if (box) await sdk().boxes.delete(box.id);
 		await forgetSshEntry(`${org}/${name}`, `cb-${org}-${name}`);
 	}
 
@@ -634,7 +660,10 @@ export function createCubicle(deps: CubicleDeps) {
 	const boxNames = async () => (await listBoxes()).map((box) => box.name);
 
 	async function listSnapshots(): Promise<CubicleSnapshot[]> {
-		return api<CubicleSnapshot[]>("GET", `/v1/orgs/${encodeURIComponent(orgName())}/snapshots`);
+		const images: CubicleSnapshot[] = [];
+		for await (const image of sdk().snapshots.list())
+			if (image.state === "complete") images.push(image);
+		return images;
 	}
 
 	async function findGoldImage(name: string): Promise<string | undefined> {
@@ -647,51 +676,33 @@ export function createCubicle(deps: CubicleDeps) {
 		return JSON.stringify([cred.api, cred.connection.org.id, cred.connection.id]);
 	}
 
-	async function findImageBuilder(boxName: string): Promise<Box> {
-		const box = await findBox(boxName);
-		if (!box) throw new Error(`Image builder ${boxName} was not found.`);
-		return box;
+	async function stopBox(boxName: string) {
+		await sdk().boxes.pause(boxName, { keepMemory: false });
+	}
+	async function captureImage(boxName: string, name: string) {
+		await stopBox(boxName);
+		return (await sdk().boxes.snapshot(boxName, name, { timeoutMs: 1_800_000 })).id;
 	}
 
-	async function stopBox(boxName: string): Promise<void> {
-		const box = await findImageBuilder(boxName);
-		if (box.state !== "stopped") await api("POST", `/v1/boxes/${box.id}/stop`);
-	}
-
-	/** Only called on Ateam's dedicated image builder. */
-	async function captureImage(boxName: string, name: string): Promise<string> {
-		const box = await findImageBuilder(boxName);
-		if (box.state !== "stopped") await api("POST", `/v1/boxes/${box.id}/stop`);
-		const deadline = Date.now() + 15 * 60_000;
-		for (;;) {
-			const current = await api<Box>("GET", `/v1/boxes/${box.id}`);
-			if (current.state === "stopped") break;
-			if (current.state === "failed" || Date.now() >= deadline)
-				throw new Error(`Box ${boxName} did not stop.`);
-			await sleep(2000);
-		}
-		const operation = await api<{ id: string }>(
-			"POST",
-			`/v1/boxes/${box.id}/snapshots`,
-			{ name },
-			{ "idempotency-key": randomUUID() },
-		);
-		const snapshotDeadline = Date.now() + 30 * 60_000;
-		for (;;) {
-			const result = await api<{ state: string; error?: unknown }>(
-				"GET",
-				`/v1/operations/${operation.id}`,
-			);
-			if (result.state === "done") break;
-			if (["failed", "unknown"].includes(result.state) || Date.now() >= snapshotDeadline)
+	async function runScript(box: string, script: string) {
+		const target = sdk().boxes.ref(box);
+		const path = `.ateam-install/setup-${randomUUID()}.sh`;
+		await target.files.write(path, script);
+		try {
+			const result = await target.exec(["bash", "-l", path], { timeoutSeconds: 1800 });
+			if (result.exitCode !== 0)
 				throw new Error(
-					`The snapshot did not complete: ${JSON.stringify(result.error ?? result.state)}`,
+					`Setup of "${box}" exited ${result.exitCode}: ${(result.stderr || result.stdout).slice(-2000)}`,
 				);
-			await sleep(2000);
+			return result.stdout;
+		} finally {
+			await target.files.remove(path).catch(() => {});
 		}
-		const id = await findGoldImage(name);
-		if (!id) throw new Error("Cubicle finished the snapshot but did not list it.");
-		return id;
+	}
+	async function uploadEngine(box: string, bundle: { tarball: string; installer: string }) {
+		const files = sdk().boxes.ref(box).files;
+		await files.write(".ateam-install/ateam-server.tar.gz", await openAsBlob(bundle.tarball));
+		await files.write(".ateam-install/install.sh", await openAsBlob(bundle.installer));
 	}
 
 	return {
@@ -700,6 +711,12 @@ export function createCubicle(deps: CubicleDeps) {
 		cancel,
 		openBrowser,
 		disconnect,
+		runScript,
+		uploadEngine,
+		prepareGolden: (root: string, base: () => Promise<string | undefined>) => {
+			const { client, prepare } = session();
+			return prepare(client, root, base);
+		},
 		provision,
 		wakeBox,
 		tunnel,
@@ -751,7 +768,7 @@ export function cubicleSshConfig(
 /** Drop the entry `cubicleSshConfig` wrote for a Box that no longer exists. */
 export function removeCubicleSshConfig(current: string, box: string, alias: string): string {
 	const pattern = new RegExp(
-		`# Ateam Cubicle ${box}\\nHost ${alias}\\n  HostName [^\\n]+\\n(?:  ControlMaster auto\\n  ControlPersist 120\\n  ControlPath ~/\\.ssh/ateam-%C\\n)?Host \\*\\n\\n?`,
+		`# Ateam Cubicle ${box}\\nHost ${alias}\\n  HostName [^\\n]+\\n(?:  User [a-f0-9-]{36}\\n  IdentityFile "[^"\\n]+"\\n  IdentitiesOnly yes\\n  StrictHostKeyChecking accept-new\\n)?(?:  ControlMaster auto\\n  ControlPersist 120\\n  ControlPath ~/\\.ssh/ateam-%C\\n)?Host \\*\\n\\n?`,
 	);
 	return current.replace(pattern, "");
 }

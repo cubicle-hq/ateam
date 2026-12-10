@@ -198,9 +198,10 @@ if [ -n "$fresh" ]; then
 else
   git reset --keep ${quoteShell(snapshot.head)} 2>/dev/null || git reset --hard ${quoteShell(snapshot.head)}
 fi
+if ! git symbolic-ref -q HEAD >/dev/null; then git checkout -B main HEAD; fi
 git update-ref ${PROJECT_BASE_REF} ${quoteShell(snapshot.head)}
 rm -f ../repository.bundle
-${snapshot.origin ? `git remote set-url origin ${quoteShell(snapshot.origin)}` : "git remote remove origin"}`;
+${snapshot.origin ? `git config remote.origin.url ${quoteShell(snapshot.origin)}` : "if git remote | grep -qx origin; then git remote remove origin; fi"}`;
 }
 
 function applyCheckoutChanges(dir: string): string {

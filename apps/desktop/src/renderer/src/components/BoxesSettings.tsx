@@ -1,14 +1,12 @@
 import { ChevronRight } from "lucide-react";
 import { useState } from "react";
-import { boxesNeedingYou, engineLabel } from "../boxes-settings";
+import { boxesNeedingYou } from "../boxes-settings";
 import { addTailscaleBox, installBox } from "../lib/box-actions";
-import { isCubicleAlias } from "../lib/project-boxes";
 import { useSetups } from "../lib/setups";
-import { BoxPage, BoxSetupPage, statusLine, useBoxActions, useBoxes } from "./BoxPage";
-import { CrossBox } from "./CrossBox";
-import { CubicleLogo } from "./CubicleLogo";
+import { BoxPage, BoxSetupPage, useBoxActions, useBoxes } from "./BoxPage";
 import { DotfilesDefault } from "./Dotfiles";
 import { EnvironmentPicker } from "./EnvironmentPicker";
+import { MachineMap } from "./MachineMap";
 import { PhonePairingPage } from "./PhonePairing";
 import {
 	Breadcrumb,
@@ -29,15 +27,21 @@ const PHONE_PAGE = "\0phone";
 // (BoxPage.tsx): what's left to set it up, its Lead, its Access and its GitHub. A box
 // added here opens its page when it's ready. Here too the desktop's Lead chat is moved
 // onto a box (client.leadBox, on the box's page), as the phone picks its Lead box in its
-// own Boxes, and the boxes are let reach each other (client.crossBox, CrossBox.tsx).
+// own Boxes. Above the list, a map (MachineMap.tsx) shows which machines reach each
+// other and which browser each box uses, and changes both by dragging.
 // It heads its own section: the list has the section's title and what it's for, a box's
 // page has crumbs back to the list in their place.
 export function BoxesSettings({ title, intro }: { title: string; intro?: string }) {
 	const { rows, github, canUpdateSsh, load } = useBoxes();
 	const { ui: promptUi, confirm } = usePrompt();
 	const actions = useBoxActions(load, confirm);
-	// The box whose page is open; null shows the list, PHONE_PAGE Pair your iPhone.
+	// The box whose page is open; null shows the list, PHONE_PAGE Pair a phone.
 	const [page, setPage] = useState<string | null>(null);
+	const [pairAlias, setPairAlias] = useState<string | undefined>(undefined);
+	const openPhonePairing = (alias?: string) => {
+		setPairAlias(alias);
+		setPage(PHONE_PAGE);
+	};
 	const setups = useSetups();
 
 	const heading = (
@@ -81,8 +85,13 @@ export function BoxesSettings({ title, intro }: { title: string; intro?: string 
 	if (page === PHONE_PAGE) {
 		return (
 			<>
-				{crumbs("Pair your iPhone")}
-				<PhonePairingPage rows={rows} onOpenBox={setPage} />
+				{crumbs("Pair a phone")}
+				<PhonePairingPage
+					key={pairAlias ?? "all"}
+					rows={rows}
+					initialAlias={pairAlias}
+					onOpenBox={setPage}
+				/>
 			</>
 		);
 	}
@@ -112,6 +121,7 @@ export function BoxesSettings({ title, intro }: { title: string; intro?: string 
 						canUpdateSsh={canUpdateSsh}
 						actions={actions}
 						confirm={confirm}
+						onPairPhone={() => openPhonePairing(open.alias)}
 						onBack={() => setPage(null)}
 					/>
 				</div>
@@ -132,8 +142,8 @@ export function BoxesSettings({ title, intro }: { title: string; intro?: string 
 							: "Machines that run your agents."}
 					</span>
 					<span className="box-list-actions">
-						<Button size="xs" variant="outline" onClick={() => setPage(PHONE_PAGE)}>
-							Pair your iPhone
+						<Button size="xs" variant="outline" onClick={() => openPhonePairing()}>
+							Pair a phone
 						</Button>
 						<EnvironmentPicker
 							addOnly
@@ -146,8 +156,16 @@ export function BoxesSettings({ title, intro }: { title: string; intro?: string 
 						/>
 					</span>
 				</div>
-				{rows.length > 1 ? <CrossBox confirm={confirm} /> : null}
-				{rows.length + pending.length > 0 ? (
+				{rows.length > 0 ? (
+					<MachineMap
+						rows={rows}
+						actions={actions}
+						confirm={confirm}
+						needsYou={needing}
+						onOpenBox={setPage}
+					/>
+				) : null}
+				{pending.length > 0 ? (
 					<ul className="box-list">
 						{pending.map((s) => (
 							<li key={`setup:${s.dest}`}>
@@ -160,39 +178,6 @@ export function BoxesSettings({ title, intro }: { title: string; intro?: string 
 												: s.state === "done"
 													? "Set up, connecting…"
 													: "Setting up over SSH…"}
-										</span>
-									</span>
-									<ChevronRight size={16} strokeWidth={1.75} className="box-row-chevron" />
-								</button>
-							</li>
-						))}
-						{rows.map((row) => (
-							<li key={row.alias}>
-								<button type="button" className="box-row" onClick={() => setPage(row.alias)}>
-									<span className="box-card-text">
-										<span className="box-card-title">
-											{isCubicleAlias(row.alias) ? (
-												<span className="mr-1.5 inline-flex align-text-bottom">
-													<CubicleLogo />
-												</span>
-											) : null}
-											{row.title}
-											{actions.leadBox === row.alias ? (
-												<span className="box-card-tag">Lead</span>
-											) : null}
-											{needing.has(row.alias) ? (
-												<span className="box-card-dot" role="img" aria-label="needs you" />
-											) : null}
-										</span>
-										<span className="box-card-detail">{row.detail}</span>
-										<span className="box-card-status">
-											<span className={`box-card-state ${row.state}`}>
-												{actions.busy[row.alias] ?? statusLine(row, Date.now())}
-											</span>
-											{" · "}
-											<span className={row.engine === "behind" ? "box-card-behind" : undefined}>
-												{engineLabel(row)}
-											</span>
 										</span>
 									</span>
 									<ChevronRight size={16} strokeWidth={1.75} className="box-row-chevron" />

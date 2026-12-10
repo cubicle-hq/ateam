@@ -184,7 +184,7 @@ export function CubicleCreateForm({
 					)}
 					{!image &&
 						cubicle.boxCreateAllowed &&
-						!["boxes:snapshot", "boxes:delete"].every((permission) =>
+						!["boxes:write", "boxes:delete", "boxes:exec", "boxes:connect"].every((permission) =>
 							cubicle.permissions?.includes(permission),
 						) && (
 							<CubicleButton onClick={() => void act(() => window.ateamHost.cubicleConnect())}>
@@ -222,16 +222,16 @@ export function CubicleCreateForm({
 					</label>
 					{!resume && (
 						<label className="cb-row">
-							<span>Resources · 20 GB disk</span>
+							<span>Resources</span>
 							<select
 								className="cb-input"
 								value={size}
 								disabled={busy}
 								onChange={(e) => setSize(e.target.value)}
 							>
-								<option value="2">2 vCPU · 4 GB RAM</option>
-								<option value="4">4 vCPU · 8 GB RAM</option>
-								<option value="8">8 vCPU · 16 GB RAM</option>
+								<option value="2">2 vCPU · 4 GiB RAM · 25 GiB disk</option>
+								<option value="4">4 vCPU · 8 GiB RAM · 50 GiB disk</option>
+								<option value="8">8 vCPU · 16 GiB RAM · 100 GiB disk</option>
 							</select>
 						</label>
 					)}

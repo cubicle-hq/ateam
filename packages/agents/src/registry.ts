@@ -1,7 +1,7 @@
 import { execFile } from "node:child_process";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
-import { AGENT_INSTALLS } from "@ateam/protocol";
+import { AGENT_INSTALLS, type Effort } from "@ateam/protocol";
 
 const pexec = promisify(execFile);
 
@@ -27,6 +27,12 @@ export interface AgentDefinition {
 	 * the CLI's own --help.
 	 */
 	yoloFlag?: string;
+	/**
+	 * Extra flag(s) appended when Auto mode is OFF, for a CLI whose own default
+	 * is autonomous mode (e.g. agy selecting auto after login). Mutually
+	 * exclusive with `yoloFlag`.
+	 */
+	safeFlag?: string;
 	/**
 	 * Flag(s) on EVERY launch of this agent, Auto on or off, fresh or resumed:
 	 * what keeps the machine's own config from running it with every permission
@@ -82,6 +88,7 @@ export interface AgentDefinition {
 	agentsCommand?: string;
 	/** How an initial task prompt is delivered (if supported). */
 	promptTransport?: PromptTransport;
+	interactivePromptFlag?: string;
 	/** Non-interactive command that installs this agent's CLI on a box (run in a
 	 *  login shell over SSH). Omitted if we don't know how to install it. */
 	install?: string;
@@ -196,6 +203,7 @@ export const AGENTS = [
 	},
 	{
 		id: "opencode",
+		interactivePromptFlag: "--prompt",
 		label: "OpenCode",
 		description: "Open-source coding agent for the terminal, IDE, and desktop.",
 		bin: "opencode",
@@ -224,6 +232,24 @@ export const AGENTS = [
 		// `opencode run` takes the message as positional arguments.
 		headless: { args: ["run"], prompt: "argv" },
 	},
+	{
+		id: "antigravity",
+		label: "Antigravity",
+		description: "Google’s terminal coding agent.",
+		bin: "agy",
+		command: "agy --new-project",
+		resumeCommand: "agy --continue",
+		resumeIdCommand: "agy --conversation",
+		interactivePromptFlag: "-i",
+		// agy otherwise selects auto by default after login when its sandbox is available.
+		safeFlag: `--settings '{"agentMode":""}'`,
+		// agy 1.5.25 evaluates --mode auto before OAuth/experiments load and falls back
+		// to default; --settings '{"agentMode":"auto"}' ensures the post-login refresh
+		// activates auto (and overrides any other agentMode in the user's settings.json).
+		yoloFlag: `--sandbox --mode auto --settings '{"agentMode":"auto"}'`,
+		install: AGENT_INSTALLS.antigravity.install,
+		loginCommand: AGENT_INSTALLS.antigravity.login,
+	},
 ] as const satisfies readonly AgentDefinition[];
 
 /** Build the launch command line for an agent (Auto, resume, or agent-mode variants). */
@@ -236,15 +262,17 @@ export function agentCommand(
 		/** Working dir to scope agent mode to (the task's worktree). */
 		cwd?: string;
 		prompt?: string;
+		effort?: Effort | null;
 		/** Id to pin a FRESH conversation to, so this tab can be resumed by name. */
 		sessionId?: string;
 		/** Resume THIS conversation — beats the cwd-scoped `resume`. */
 		resumeSessionId?: string;
 	} = {},
 ): string {
-	// Auto picks the agent's automatic mode; off, the agent's own config decides.
+	// Auto picks the agent's automatic mode; off, safeFlag keeps a CLI that defaults
+	// to auto in its safe mode, otherwise the agent's own config decides.
 	// The guard rides on every launch, so neither can mean every check is off.
-	const flags = [opts.yolo ? agent.yoloFlag : undefined, agent.guardFlag].filter(Boolean);
+	const flags = [opts.yolo ? agent.yoloFlag : agent.safeFlag, agent.guardFlag].filter(Boolean);
 	const withMode = (cmd: string) => [cmd, ...flags].join(" ");
 	// Agent mode launches the tool's own multi-agent board (interactive — it takes
 	// the task description itself), so it ignores the prompt/resume variants. The
@@ -262,6 +290,14 @@ export function agentCommand(
 	const base =
 		resumeOne ?? (opts.resume && agent.resumeCommand ? agent.resumeCommand : agent.command);
 	let cmd = withMode(base);
+	// agy 1.5.19 uses --add-dir for the agent's workspace roots even when its
+	// terminal already starts in that directory. Without it hooks can be absent.
+	if (agent.id === "antigravity" && opts.cwd) cmd += " --add-dir " + sq(opts.cwd);
+	if (opts.effort && agent.id === "codex") {
+		cmd = `${cmd} -c model_reasoning_effort=${sq(JSON.stringify(opts.effort))}`;
+	} else if (opts.effort && agent.id === "claude") {
+		cmd = `${cmd} --effort ${sq(opts.effort)}`;
+	}
 	// Only a fresh launch takes an id: a resumed conversation already has one,
 	// and handing it a second would either be refused or fork it in two.
 	if (opts.sessionId && agent.sessionIdFlag && !resumeOne && !opts.resume) {
@@ -271,7 +307,7 @@ export function agentCommand(
 	// Single-quoted for the login shell; claude/codex take the prompt as a
 	// positional argument, opencode via --prompt.
 	const q = sq(opts.prompt);
-	return agent.id === "opencode" ? `${cmd} --prompt ${q}` : `${cmd} ${q}`;
+	return [cmd, agent.interactivePromptFlag, q].filter(Boolean).join(" ");
 }
 
 export type AgentId = (typeof AGENTS)[number]["id"];

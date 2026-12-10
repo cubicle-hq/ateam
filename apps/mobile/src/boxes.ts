@@ -21,7 +21,8 @@ export interface SavedBox extends SavedConnection {
 }
 
 /** A box is its address: the host (case-insensitive) and the port it's reached at. */
-export function boxKey(b: { host: string; port: string }): string {
+export function boxKey(b: Pick<SavedConnection, "host" | "port" | "ssh">): string {
+	if (b.ssh) return `ssh:${b.ssh.user}@${b.host.trim().toLowerCase()}:${b.port.trim() || "22"}`;
 	return `${b.host.trim().toLowerCase()}:${b.port.trim() || "8787"}`;
 }
 
@@ -110,12 +111,19 @@ export function alwaysOnInForm(box: SavedConnection | null): boolean {
 	return box === null ? true : box.sleeps === false;
 }
 
+/** A box that connecting to wakes: reached over SSH at a provider whose gateway wakes
+ *  the machine on its first packet (providers.ts sshWakes). The phone needs no key to
+ *  wake it, and a try in the background mustn't dial it, as the dial is the wake. */
+export function dialWakes(box: SavedConnection): boolean {
+	return Boolean(box.ssh) && wakesThrough(box)?.sshWakes === true;
+}
+
 /** Why this phone can't wake a box its provider puts to sleep, when it can't (no
  *  waker for it): its name there is missing, else the provider's key. Null for a
- *  box with no provider, which nothing wakes. */
+ *  box with no provider, which nothing wakes, and for one connecting to wakes. */
 export function cantWakeReason(box: SavedConnection): string | null {
 	const def = wakesThrough(box);
-	if (!def) return null;
+	if (!def || dialWakes(box)) return null;
 	if (!filled(def, "box", box.provider?.box ?? {})) {
 		return `This phone doesn't have its name at ${def.label}, so it can't wake it.`;
 	}
@@ -150,22 +158,67 @@ export function removeBox(list: SavedBox[], key: string): SavedBox[] {
 	return list.filter((b) => boxKey(b) !== key);
 }
 
-/** What a card is called: the box's name at its provider, else its host. */
+/** The SSH identities (Keychain entries) `before` used and `after` no longer does: a
+ *  box removed, or edited onto a new key or password. One still in use stays. */
+export function droppedIdentities(before: SavedConnection[], after: SavedConnection[]): string[] {
+	const kept = new Set(after.flatMap((b) => (b.ssh ? [b.ssh.identity] : [])));
+	const dropped = before.flatMap((b) =>
+		b.ssh && !kept.has(b.ssh.identity) ? [b.ssh.identity] : [],
+	);
+	return [...new Set(dropped)];
+}
+
+/** What a card is called: the box's name at its provider, its paired label, else its host. */
 export function boxTitle(b: SavedConnection): string {
-	return wakeMachineName(b.provider) || b.host;
+	return wakeMachineName(b.provider) || b.label || b.host;
 }
 
 /** The line under the title: the address the title doesn't already show, then the provider. */
 export function boxSubtitle(b: SavedConnection): string {
 	const addr = boxTitle(b) === b.host ? `port ${b.port}` : `${b.host}:${b.port}`;
 	const def = providerById(b.provider?.id);
-	return def ? `${addr} · ${def.label}` : addr;
+	return [
+		b.ssh ? `SSH · ${b.ssh.user}` : null,
+		addr,
+		def?.label,
+		b.createdServer ? `Hetzner #${b.createdServer.id}` : null,
+	]
+		.filter(Boolean)
+		.join(" · ");
+}
+
+/** How this phone reaches a box, for its settings: over SSH, with what it logs in
+ *  with (kept on this phone), or at its address on the tailnet. */
+export function connectionOf(b: SavedConnection): { label: string; detail: string } {
+	if (b.ssh) {
+		const login = b.ssh.auth === "key" ? "key" : "password";
+		return {
+			label: "SSH",
+			detail: `${b.ssh.user}@${b.host}:${b.port || "22"} · ${login} on this phone`,
+		};
+	}
+	return { label: "Tailscale", detail: `${b.host}:${b.port} · needs Tailscale on this phone` };
 }
 
 function isConnection(v: unknown): v is SavedConnection {
 	if (typeof v !== "object" || v === null) return false;
 	const c = v as Record<string, unknown>;
-	return typeof c.host === "string" && c.host.trim() !== "" && typeof c.port === "string";
+	if (typeof c.host !== "string" || !c.host.trim() || typeof c.port !== "string") return false;
+	if (c.label !== undefined && typeof c.label !== "string") return false;
+	if (c.ssh !== undefined) {
+		if (!c.ssh || typeof c.ssh !== "object") return false;
+		const ssh = c.ssh as Record<string, unknown>;
+		if (
+			typeof ssh.user !== "string" ||
+			!ssh.user ||
+			typeof ssh.identity !== "string" ||
+			!ssh.identity ||
+			(ssh.auth !== "key" && ssh.auth !== "password") ||
+			(ssh.hostKey !== undefined && typeof ssh.hostKey !== "string")
+		)
+			return false;
+	}
+	return true;
 }
 
 /** The stored list, or, from before the phone kept one, the single connection it
@@ -231,6 +284,15 @@ export function awayOf(link: BoxLink | undefined): "asleep" | "offline" | null {
 	if (!link || link.state === "live") return null;
 	if (link.asleep) return "asleep";
 	return link.error ? "offline" : null;
+}
+
+/** The board's status dot, over every box: "up" while each one that should be
+ *  answering is, "partial" while some box is offline and another is up, "down" when
+ *  none is up. A box that sleeps is where it should be, so it doesn't count against
+ *  "up": a dot that went amber for every sleeping box would never be green. */
+export function fleetHealth(links: (BoxLink | undefined)[]): "up" | "partial" | "down" {
+	if (!links.some((l) => l?.state === "live")) return "down";
+	return links.some((l) => awayOf(l) === "offline") ? "partial" : "up";
 }
 
 /** The box whose Lead the phone talks to: the one picked in Boxes while it is

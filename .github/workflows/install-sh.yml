@@ -6,9 +6,10 @@ name: install.sh
 # raw.githubusercontent.com/cubicle-hq/ateam/main/packages/server/scripts/install.sh
 # into bash. A merge is therefore a rollout to every new install, with no release
 # in between, so this runs the PR's copy for real before it gets there. It also
-# runs daily against main to catch changes to Node 22, npm prebuilds and gh's
-# release assets. Build the server from this checkout so the fork can verify
-# installation before its first release and every run tests matching code.
+# builds the matching server payload and runs daily against main to catch changes
+# in Node 22, npm prebuilds and gh's release assets. During lifecycle rollout, test
+# both the live installer and the coordinated candidate. Activate the candidate
+# only after the latest released server contains ateamLifecycle:1.
 #
 # Not a required check: the "Protect" ruleset requires `ci` only, and these runs
 # depend on nodejs.org (nvm), GitHub releases and the npm registry.
@@ -17,6 +18,13 @@ on:
     branches: [main]
     paths:
       - packages/server/scripts/install.sh
+      - packages/server/scripts/install-coordinated.sh
+      - packages/server/scripts/install-browser.sh
+      - packages/server/scripts/build.ts
+      - packages/server/scripts/test-lifecycle.py
+      - packages/server/scripts/test-install-lifecycle.py
+      - packages/server/src/cli.ts
+      - packages/server/src/daemon-ownership.ts
       - .github/workflows/install-sh.yml
   schedule:
     - cron: "23 5 * * *"
@@ -40,23 +48,6 @@ env:
   DAEMON_PAT: ateam-app/cli\.js daemon
 
 jobs:
-  build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: 1.3.11
-      - run: bun install --frozen-lockfile --ignore-scripts
-      - run: bun run --filter @ateam/server build:release
-      - uses: actions/upload-artifact@v4
-        with:
-          name: installer-server
-          path: packages/server/dist/ateam-server.tar.gz
-          if-no-files-found: error
-          retention-days: 1
-
   lint:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -75,8 +66,8 @@ jobs:
           echo "$SHELLCHECK_SHA256  $tarball" | sha256sum -c -
           tar -xzf "$tarball" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/shellcheck-$SHELLCHECK_VERSION" >>"$GITHUB_PATH"
-      - run: bash -n packages/server/scripts/install.sh
-      - run: shellcheck --version && shellcheck -S warning packages/server/scripts/install.sh
+      - run: bash -n packages/server/scripts/install.sh && bash -n packages/server/scripts/install-coordinated.sh && bash -n packages/server/scripts/install-browser.sh
+      - run: shellcheck --version && shellcheck -S warning packages/server/scripts/install.sh packages/server/scripts/install-coordinated.sh packages/server/scripts/install-browser.sh
       # An option it doesn't know stops it before it touches anything: a typo such as
       # --tailscle must not install a box without what was asked for.
       - name: An unknown option is refused
@@ -86,13 +77,29 @@ jobs:
           fi
           echo "$out" | grep -F "unknown option: --tailscle"
 
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.11
+      - run: bun install --frozen-lockfile --ignore-scripts
+      - run: bun run packages/server/scripts/build.ts
+      - run: tar -czf /tmp/ateam-server.tar.gz -C packages/server/dist cli.js daemon.js desktop.js desktop-wallpaper.png package.json install-browser.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate-server
+          path: /tmp/ateam-server.tar.gz
+
   e2e:
     needs: build
-    name: e2e (${{ matrix.runner }})
+    name: e2e (${{ matrix.runner }}, ${{ matrix.installer }})
     strategy:
       fail-fast: false
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]
+        installer: [install.sh, install-coordinated.sh]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
     # A bare box. No systemd in a container, so no --service: the service job
@@ -112,15 +119,16 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: installer-server
-          path: /home/tester
+          name: candidate-server
+          path: /tmp/ateam-candidate
       # The way the desktop runs it: a login shell piping the script into
       # `bash -s`, so the script is on stdin and anything in it that reads stdin
-      # would eat the rest of the script. Use the checkout's built tarball.
+      # would eat the rest of the script. Use this commit's server: startup and
+      # installation share a lifecycle contract, checked before activation.
       - name: Run install.sh as the box user
         run: |
-          install -o tester -m 0644 packages/server/scripts/install.sh /home/tester/install.sh
-          su - tester -c 'cat ~/install.sh | ATEAM_TARBALL=/home/tester/ateam-server.tar.gz bash -s' 2>&1 | tee "$RUNNER_TEMP/install.log"
+          install -o tester -m 0644 packages/server/scripts/${{ matrix.installer }} /home/tester/install.sh
+          su - tester -c 'cat ~/install.sh | ATEAM_TARBALL=/tmp/ateam-candidate/ateam-server.tar.gz bash -s' 2>&1 | tee "$RUNNER_TEMP/install.log"
       - name: Check the handshake step printed OK
         run: awk "$HANDSHAKE_OK" "$RUNNER_TEMP/install.log"
       - name: Check gh runs as the box user
@@ -130,8 +138,13 @@ jobs:
       # running. It must stop that daemon and answer from the new dist (#171).
       - name: Note the daemon the re-run must replace
         run: pgrep -f "$DAEMON_PAT" | tee "$RUNNER_TEMP/daemon.pid"
+      # As if the browser had been installed: the re-run then tries to update its
+      # TaskWindow. This container has no service manager, so that fails, and the
+      # engine update must go on regardless.
+      - name: Mark the browser as installed
+        run: su - tester -c 'mkdir -p ~/.ateam/browser && echo test >~/.ateam/browser/vnc-password'
       - name: Re-run install.sh over the running install
-        run: su - tester -c 'cat ~/install.sh | ATEAM_TARBALL=/home/tester/ateam-server.tar.gz bash -s' 2>&1 | tee "$RUNNER_TEMP/rerun.log"
+        run: su - tester -c 'cat ~/install.sh | ATEAM_TARBALL=/tmp/ateam-candidate/ateam-server.tar.gz bash -s' 2>&1 | tee "$RUNNER_TEMP/rerun.log"
       # The pid check is the one that does not take install.sh's word for it: a
       # re-run that never stopped the old daemon still prints "stopped" and gets
       # an OK from it.
@@ -143,6 +156,9 @@ jobs:
           daemons="$(pgrep -f "$DAEMON_PAT" | paste -sd ' ')"
           echo "daemon $old -> $daemons"
           [ "$(wc -w <<<"$daemons")" = 1 ] && [ "$daemons" != "$old" ]
+      - name: Check a failed TaskWindow update didn't stop the engine update
+        run: |
+          grep -F "WARNING: TaskWindow wasn't updated" "$RUNNER_TEMP/rerun.log"
 
   # --service, which every Ateam client passes, needs systemd, and a container
   # has none. The runner VM does, with passwordless sudo, so a box user with sudo
@@ -150,23 +166,26 @@ jobs:
   # ships Node and gh); the e2e job covers that part.
   service:
     needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        installer: [install.sh, install-coordinated.sh]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
-          name: installer-server
-          path: ${{ runner.temp }}/installer-server
+          name: candidate-server
+          path: /tmp/ateam-candidate
       - name: Prepare a box user with passwordless sudo
         run: |
           sudo useradd -m -s /bin/bash tester
           echo 'tester ALL=(ALL) NOPASSWD:ALL' | sudo tee /etc/sudoers.d/tester >/dev/null
           sudo chmod 0440 /etc/sudoers.d/tester
-          sudo install -o tester -m 0644 packages/server/scripts/install.sh /home/tester/install.sh
-          sudo install -o tester -m 0644 "$RUNNER_TEMP/installer-server/ateam-server.tar.gz" /home/tester/ateam-server.tar.gz
+          sudo install -o tester -m 0644 packages/server/scripts/${{ matrix.installer }} /home/tester/install.sh
       - name: Run install.sh --service as the box user
-        run: sudo su - tester -c 'cat ~/install.sh | ATEAM_TARBALL=/home/tester/ateam-server.tar.gz bash -s -- --service' 2>&1 | tee "$RUNNER_TEMP/install.log"
+        run: sudo su - tester -c 'cat ~/install.sh | ATEAM_TARBALL=/tmp/ateam-candidate/ateam-server.tar.gz bash -s -- --service' 2>&1 | tee "$RUNNER_TEMP/install.log"
       - name: Check the service owns the daemon
         run: |
           awk "$HANDSHAKE_OK" "$RUNNER_TEMP/install.log"
@@ -181,8 +200,37 @@ jobs:
           echo "oom_score_adj $(cat "/proc/$main/oom_score_adj")"
           [ "$(cat "/proc/$main/oom_score_adj")" = -500 ]
           echo "$main" >"$RUNNER_TEMP/main.pid"
+      # A box whose browser an older release installed: TaskWindow behind this
+      # release's pin, run by the system unit install-browser.sh writes. Chrome
+      # itself isn't needed to update the daemon.
+      - name: Stand in for a browser an older release installed
+        run: |
+          cat >"$RUNNER_TEMP/old-browser.sh" <<'EOF'
+          set -euo pipefail
+          node="$(sed -n 's/^exec \([^ ]*\) .*/\1/p' ~/.local/bin/ateam | head -1)"
+          PATH="$(dirname "$node"):$PATH" npm install --prefix ~/.ateam/browser/taskwindow \
+            --omit=dev --no-audit --no-fund taskwindow@0.2.13 >/dev/null
+          mkdir -p ~/.ateam/browser
+          echo test >~/.ateam/browser/vnc-password
+          echo "$node"
+          EOF
+          sudo install -o tester -m 0644 "$RUNNER_TEMP/old-browser.sh" /home/tester/old-browser.sh
+          node="$(sudo su - tester -c 'bash ~/old-browser.sh')"
+          printf '%s\n' '[Unit]' 'Description=Ateam browser: ateam-taskwindow' '[Service]' \
+            'User=tester' 'WorkingDirectory=/home/tester' 'Environment=HOME=/home/tester' \
+            'Environment=TASKWINDOW_PORT=9377' \
+            "ExecStart=$node /home/tester/.ateam/browser/taskwindow/node_modules/taskwindow/src/index.js" \
+            'Restart=always' 'RestartSec=3' | sudo tee /etc/systemd/system/ateam-taskwindow.service >/dev/null
+          sudo systemctl daemon-reload
+          sudo systemctl start ateam-taskwindow.service
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:9377/health | grep -F '"version":"0.2.13"'; then break; fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:9377/health | grep -F '"version":"0.2.13"'
+          systemctl show -p MainPID --value ateam-taskwindow.service | tee "$RUNNER_TEMP/tw.pid"
       - name: Re-run install.sh --service over the running service
-        run: sudo su - tester -c 'cat ~/install.sh | ATEAM_TARBALL=/home/tester/ateam-server.tar.gz bash -s -- --service' 2>&1 | tee "$RUNNER_TEMP/rerun.log"
+        run: sudo su - tester -c 'cat ~/install.sh | ATEAM_TARBALL=/tmp/ateam-candidate/ateam-server.tar.gz bash -s -- --service' 2>&1 | tee "$RUNNER_TEMP/rerun.log"
       - name: Check the upgrade restarted the service
         run: |
           grep -E '^    stopped the old daemon \(pid [0-9]+\)' "$RUNNER_TEMP/rerun.log"
@@ -195,3 +243,77 @@ jobs:
           echo "MainPID $old -> $main; daemons: $daemons"
           [ "$main" != "$old" ]
           [ "$daemons" = "$main" ]
+      - name: Check the re-run moved TaskWindow to this release's pin
+        run: |
+          pin="$(sed -n 's/^TASKWINDOW_VERSION="\${TASKWINDOW_VERSION:-\([0-9.]*\)}"$/\1/p' packages/server/scripts/install-browser.sh)"
+          echo "pin: $pin"
+          [ -n "$pin" ]
+          grep -F "TaskWindow $pin is running" "$RUNNER_TEMP/rerun.log"
+          sudo grep -F "TaskWindow 0.2.13 -> $pin" /home/tester/.ateam/browser-install.log
+          curl -fsS http://127.0.0.1:9377/health | grep -F "\"version\":\"$pin\""
+          old="$(cat "$RUNNER_TEMP/tw.pid")"
+          new="$(systemctl show -p MainPID --value ateam-taskwindow.service)"
+          echo "ateam-taskwindow MainPID $old -> $new"
+          [ "$new" != "$old" ]
+          sudo grep -F "update the box in the Ateam app" /home/tester/.taskwindow/managed
+      # A box where an agent ran `taskwindow update` before 0.2.22: a login unit
+      # runs this prefix's daemon on old code and holds the port, the files are
+      # already at the pin (so they read "up to date"), and ateam-taskwindow
+      # crash-loops. The next box update must still end on the pin.
+      - name: Stand in for a box an agent's `taskwindow update` left stuck
+        run: |
+          uid="$(id -u tester)"
+          sudo loginctl enable-linger tester
+          for _ in $(seq 1 20); do [ -S "/run/user/$uid/bus" ] && break; sleep 1; done
+          sudo systemctl stop ateam-taskwindow.service
+          cat >"$RUNNER_TEMP/stuck-box.sh" <<'EOF'
+          set -euo pipefail
+          export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          node="$(sed -n 's/^exec \([^ ]*\) .*/\1/p' ~/.local/bin/ateam | head -1)"
+          export PATH="$(dirname "$node"):$PATH"
+          prefix=~/.ateam/browser/taskwindow
+          npm install --prefix "$prefix" --omit=dev --no-audit --no-fund taskwindow@0.2.13 >/dev/null
+          npm install -g --prefix "$prefix" --no-audit --no-fund taskwindow@0.2.13 >/dev/null
+          mkdir -p ~/.config/systemd/user
+          printf '%s\n' '[Unit]' 'Description=TaskWindow daemon' '[Service]' \
+            "ExecStart=$node $prefix/node_modules/taskwindow/src/index.js" 'Restart=always' 'RestartSec=2' \
+            '[Install]' 'WantedBy=default.target' >~/.config/systemd/user/taskwindow.service
+          systemctl --user daemon-reload
+          systemctl --user enable --now taskwindow.service
+          for _ in $(seq 1 30); do curl -fsS http://127.0.0.1:9377/health | grep -qF '"version":"0.2.13"' && break; sleep 1; done
+          curl -fsS http://127.0.0.1:9377/health | grep -F '"version":"0.2.13"'
+          npm install --prefix "$prefix" --omit=dev --no-audit --no-fund "taskwindow@$1" >/dev/null
+          EOF
+          sudo install -o tester -m 0644 "$RUNNER_TEMP/stuck-box.sh" /home/tester/stuck-box.sh
+          pin="$(sed -n 's/^TASKWINDOW_VERSION="\${TASKWINDOW_VERSION:-\([0-9.]*\)}"$/\1/p' packages/server/scripts/install-browser.sh)"
+          sudo su - tester -c "bash ~/stuck-box.sh $pin"
+          sudo systemctl start ateam-taskwindow.service
+          sleep 5
+          # The stand-in is right only if the files read as the pin while 0.2.13 answers.
+          curl -fsS http://127.0.0.1:9377/health | grep -F '"version":"0.2.13"'
+          sudo test -d /home/tester/.ateam/browser/taskwindow/lib/node_modules/taskwindow
+      - name: Re-run install.sh --service over the stuck box
+        run: sudo su - tester -c 'cat ~/install.sh | ATEAM_TARBALL=/tmp/ateam-candidate/ateam-server.tar.gz bash -s -- --service' 2>&1 | tee "$RUNNER_TEMP/stuck.log"
+      - name: Check the stuck box ends on the pin, run by ateam-taskwindow
+        run: |
+          pin="$(sed -n 's/^TASKWINDOW_VERSION="\${TASKWINDOW_VERSION:-\([0-9.]*\)}"$/\1/p' packages/server/scripts/install-browser.sh)"
+          sudo grep -F "TaskWindow $pin: up to date" /home/tester/.ateam/browser-install.log
+          sudo grep -F "removed the second TaskWindow service" /home/tester/.ateam/browser-install.log
+          sudo grep -F "TaskWindow $pin is running" /home/tester/.ateam/browser-install.log
+          curl -fsS http://127.0.0.1:9377/health | grep -F "\"version\":\"$pin\""
+          sudo test ! -e /home/tester/.config/systemd/user/taskwindow.service
+          sudo test ! -e /home/tester/.ateam/browser/taskwindow/lib
+          main="$(systemctl show -p MainPID --value ateam-taskwindow.service)"
+          holder="$(sudo ss -ltnpH 'sport = :9377' | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2)"
+          echo "ateam-taskwindow MainPID $main; port 9377 held by $holder"
+          [ "$holder" = "$main" ]
+
+      - name: Race and crash recovery with real daemons
+        run: |
+          sudo install -o tester -m 0644 packages/server/scripts/test-lifecycle.py /home/tester/test-lifecycle.py
+          sudo su - tester -c 'ATEAM_LIFECYCLE_TEST=1 python3 ~/test-lifecycle.py ~/ateam-app/cli.js'
+      - name: Installer interruption, reconnects, RPC update and live PTY
+        if: matrix.installer == 'install-coordinated.sh'
+        run: |
+          sudo install -o tester -m 0644 packages/server/scripts/test-install-lifecycle.py /home/tester/test-install-lifecycle.py
+          sudo su - tester -c 'ATEAM_LIFECYCLE_TEST=1 python3 ~/test-install-lifecycle.py ~/install.sh /tmp/ateam-candidate/ateam-server.tar.gz'

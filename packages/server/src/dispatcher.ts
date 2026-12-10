@@ -61,6 +61,7 @@ import {
 	type TaskWait,
 	type UpdateLoopInput,
 } from "@ateam/protocol";
+import { readAgentEffort } from "./agent-effort";
 import { installBrowser, openBrowserView } from "./browser";
 import { credentialStatuses, credentialsPath, updateCredentials } from "./credentials-file";
 import { dotfilesFor, validateDotfiles } from "./dotfiles";
@@ -71,13 +72,14 @@ import { GithubIssues } from "./github-issues";
 import { createIssueTask } from "./issue-tasks";
 import { refreshLoginPath } from "./login-env";
 import { nextCronRun } from "./loops/runner";
-import { LOOP_TEMPLATES } from "./loops/templates";
+import { LOOP_TEMPLATES, loopTaskId, readLoopNotes } from "./loops/templates";
+import type { ClearProposalRequest } from "./proposals";
 import { createSizeArbiter } from "./pty/size-arbiter";
 import { ENGINE_RELEASE } from "./release";
 import {
 	boardToolsMissing,
-	liveAgentIds,
 	type Services,
+	taskSessionAgents,
 	toProjectDTO,
 	toSessionDTO,
 	toTaskDTO,
@@ -223,9 +225,11 @@ export function createDispatcher(engine: Engine): Dispatcher {
 			};
 		}
 		const reason =
-			changed === null && !existsSync(task.worktreePath)
-				? "merged, worktree folder already gone"
-				: "merged, clean, no live session";
+			changed !== null
+				? "merged, clean, no live session"
+				: existsSync(task.worktreePath)
+					? "merged, folder is no longer a git worktree"
+					: "merged, worktree folder already gone";
 		return { recommended: true, reason, live, changed };
 	}
 
@@ -407,7 +411,7 @@ export function createDispatcher(engine: Engine): Dispatcher {
 					toTaskDTO(
 						t,
 						services.pendingSeeds.has(t.id),
-						liveAgentIds(db, services.pty, t.id),
+						taskSessionAgents(db, services.pty, t.id),
 						boardToolsMissing(services.pty, services.boardConnections, t.id),
 					),
 				),
@@ -450,7 +454,7 @@ export function createDispatcher(engine: Engine): Dispatcher {
 			return toTaskDTO(
 				row!,
 				false,
-				liveAgentIds(db, services.pty, id),
+				taskSessionAgents(db, services.pty, id),
 				boardToolsMissing(services.pty, services.boardConnections, id),
 			);
 		},
@@ -481,16 +485,17 @@ export function createDispatcher(engine: Engine): Dispatcher {
 			return toTaskDTO(
 				task,
 				false,
-				liveAgentIds(db, services.pty, id),
+				taskSessionAgents(db, services.pty, id),
 				boardToolsMissing(services.pty, services.boardConnections, id),
 			);
 		},
 		[CH.peersSendFromLead]: async (req: { taskId: string; body: string }) =>
 			engine.messageFrom("lead", { to: req.taskId, body: req.body }),
 		// An agent on a linked box (cross-box): this box's tasks, and a message to one.
-		[CH.peersList]: async (req?: { search?: unknown }) =>
+		[CH.peersList]: async (req?: { search?: unknown; recipient?: unknown }) =>
 			engine.peersForBox(
 				typeof req?.search === "string" && req.search.trim() ? req.search.trim() : undefined,
+				typeof req?.recipient === "string" ? req.recipient.trim() : undefined,
 			),
 		// The user replying to a task's agent from the Lead chat, without opening it.
 		[CH.tasksMessage]: async (req: { taskId: string; body: string }) =>
@@ -506,17 +511,17 @@ export function createDispatcher(engine: Engine): Dispatcher {
 			return toTaskDTO(
 				repo.getTask(db, req.taskId)!,
 				false,
-				liveAgentIds(db, services.pty, req.taskId),
+				taskSessionAgents(db, services.pty, req.taskId),
 				boardToolsMissing(services.pty, services.boardConnections, req.taskId),
 			);
 		},
 		// The user created a proposed task or loop, or dismissed it (proposals.ts).
-		[CH.tasksClearProposal]: async (req: { taskId: string; proposalId: string }) => {
+		[CH.tasksClearProposal]: async (req: ClearProposalRequest) => {
 			engine.clearProposal(req);
 			return toTaskDTO(
 				repo.getTask(db, req.taskId)!,
 				false,
-				liveAgentIds(db, services.pty, req.taskId),
+				taskSessionAgents(db, services.pty, req.taskId),
 				boardToolsMissing(services.pty, services.boardConnections, req.taskId),
 			);
 		},
@@ -546,7 +551,7 @@ export function createDispatcher(engine: Engine): Dispatcher {
 			return toTaskDTO(
 				row!,
 				false,
-				liveAgentIds(db, services.pty, id),
+				taskSessionAgents(db, services.pty, id),
 				boardToolsMissing(services.pty, services.boardConnections, id),
 			);
 		},
@@ -565,7 +570,7 @@ export function createDispatcher(engine: Engine): Dispatcher {
 			return toTaskDTO(
 				row!,
 				false,
-				liveAgentIds(db, services.pty, id),
+				taskSessionAgents(db, services.pty, id),
 				boardToolsMissing(services.pty, services.boardConnections, id),
 			);
 		},
@@ -698,6 +703,19 @@ export function createDispatcher(engine: Engine): Dispatcher {
 		},
 
 		// ---- agents ----
+		[CH.agentsEffort]: (input: { projectId: string; agentId: string; loopId?: string }) => {
+			const project = requireProjectFor(services, input.projectId);
+			const loop = input.loopId && repo.getLoop(db, input.loopId);
+			const taskId =
+				loop && loop.projectId === project.id
+					? (loop.config?.taskId ?? loop.config?.lastTaskId)
+					: undefined;
+			const task = typeof taskId === "string" ? repo.getTask(db, taskId) : undefined;
+			return readAgentEffort(
+				input.agentId,
+				task?.projectId === project.id ? task.worktreePath : project.repoPath,
+			);
+		},
 		[CH.agentsList]: async () => {
 			// Opening the picker is the moment the user expects it to be current, and
 			// this process's PATH is otherwise a snapshot from when the engine
@@ -756,7 +774,7 @@ export function createDispatcher(engine: Engine): Dispatcher {
 			const task = repo.getTask(db, session.taskId);
 			const root = task?.worktreePath ?? session.cwd;
 			// The conversation: minted by Ateam for Claude, else the id the agent's
-			// own hooks last reported from this terminal (Codex).
+			// own hooks last reported from this terminal (Codex, Antigravity).
 			const sessionId =
 				session.agentSessionId ?? repo.latestReportedAgentSessionId(db, terminalId);
 			return listSkills(session.agentId, { cwd: session.cwd || root, root, sessionId });
@@ -774,6 +792,7 @@ export function createDispatcher(engine: Engine): Dispatcher {
 			const agents = await listAgents();
 			return {
 				protocolVersion: PROTOCOL_VERSION,
+				installationId: repo.getSettings(db).installationId,
 				minClient: MIN_CLIENT_PROTOCOL,
 				agents: agents.filter((a) => a.available).map((a) => a.id),
 				release: ENGINE_RELEASE,
@@ -818,7 +837,7 @@ export function createDispatcher(engine: Engine): Dispatcher {
 			const env = { ...process.env };
 			delete env.ATEAM_TARBALL;
 			delete env.ATEAM_VERSION;
-			spawn("bash", ["-lc", `curl -fsSL ${INSTALL_URL} | bash -s -- --service`], {
+			spawn("bash", ["-o", "pipefail", "-lc", `curl -fsSL ${INSTALL_URL} | bash -s -- --service`], {
 				detached: true,
 				stdio: ["ignore", log, log],
 				env,
@@ -842,8 +861,23 @@ export function createDispatcher(engine: Engine): Dispatcher {
 		},
 		// The box's browser view (noVNC). Nothing to start: install-browser.sh runs
 		// it as services. taskId only routes the call to the task's engine.
-		[CH.browserView]: async (taskId: string) => {
-			requireTask(services, taskId);
+		[CH.browserSessionSelect]: (taskId: string, terminalId: string, target: unknown) => {
+			if (!services.sessionBrowsers) throw new Error("This session has no shared browser.");
+			return services.sessionBrowsers.select(taskId, terminalId, target);
+		},
+		[CH.sharedBrowserView]: async () => openBrowserView(services.userDataDir),
+		[CH.browserView]: async (taskId: string, resolveHost?: boolean, terminalId?: string) => {
+			const task = requireTask(services, taskId);
+			const session = terminalId ? repo.getSessionByTerminal(db, terminalId) : undefined;
+			if (session?.taskId === taskId && (session.browserRoute === "own" || session.browserRoute === "own-new" || session.browserRoute === "own-unavailable"))
+				return openBrowserView(services.userDataDir);
+			if (task.browserHost?.startsWith("mac:"))
+				throw new Error("This task uses Chrome on its paired Mac. Open Chrome on that Mac to view its tabs.");
+			if (task.browserHost && resolveHost === true) return { host: task.browserHost };
+			if (task.browserHost)
+				throw new Error(
+					"This task uses a shared browser. Open its host in an updated Ateam client.",
+				);
 			return openBrowserView(services.userDataDir);
 		},
 		// Clients request setup when opening a missing Box desktop. The install
@@ -940,8 +974,18 @@ export function createDispatcher(engine: Engine): Dispatcher {
 			engine.sendLoopsUpdated();
 			return loops;
 		},
-		[CH.loopsDelete]: (id: string) => {
+		// A loop's notes, read by a move to another environment (readLoopNotes).
+		[CH.loopsState]: (id: string) => readLoopNotes(db, id),
+		// `archiveTask`: a move to another environment. The loop's task stays here
+		// with its worktree, archived, rather than turning into a plain task in
+		// the sidebar that starts its agent again when opened.
+		[CH.loopsDelete]: (id: string, opts?: { archiveTask?: boolean }) => {
+			const archive = opts?.archiveTask ? loopTaskId(db, id) : null;
 			const loops = loopRunner.deleteUserLoop(id);
+			if (archive) {
+				repo.updateTask(db, archive, { archivedAt: Date.now() });
+				engine.sendTaskUpdated(archive);
+			}
 			engine.sendLoopsUpdated();
 			return loops;
 		},
@@ -1054,19 +1098,16 @@ export function createDispatcher(engine: Engine): Dispatcher {
 			// mints its own ids, or a tab that started life as a `--continue`),
 			// fall back to the newest conversation in the worktree — the same best
 			// effort the app made before, now at least aimed at the right task.
-			// Retire the old tab only once the new one is actually up. `restored`
-			// is a one-way door — the strip lists `stranded`/`reaped` and nothing
-			// else (repo.listRestorableSessions) — and a launch really can fail
-			// here: spawnAgentInTask refuses when the agent's CLI has gone missing
-			// from this machine. Stamping first would then retire the conversation
-			// with no tab to show for it, and no way back to it.
-			const spawned = await spawnAgentInTask(services, engine.sendTaskUpdated, {
-				taskId: task.id,
-				agentId: dead.agentId,
-				...(dead.agentSessionId ? { resumeSessionId: dead.agentSessionId } : { resume: true }),
-			});
-			repo.updateSession(db, dead.id, { exitReason: "restored" });
-			return spawned;
+			return spawnAgentInTask(
+				services,
+				engine.sendTaskUpdated,
+				{
+					taskId: task.id,
+					agentId: dead.agentId,
+					...(dead.agentSessionId ? { resumeSessionId: dead.agentSessionId } : { resume: true }),
+				},
+				dead.id,
+			);
 		},
 	} satisfies Record<string, (...args: never[]) => unknown>;
 

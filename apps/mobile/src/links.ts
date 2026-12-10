@@ -32,6 +32,7 @@ import {
 	boxKey,
 	CONNECTION_LOST,
 	cantWakeReason,
+	dialWakes,
 	NEW_LINK,
 	NO_PROVIDER_HINT,
 	wakesThrough,
@@ -46,6 +47,27 @@ import type { SavedConnection } from "./storage";
 export const REWAKE_MS = 60_000;
 // A box someone waits on is retried 1 s after a failure, doubling up to this.
 export const WAITED_RETRY_CAP_MS = 15_000;
+// A box that isn't answering, and isn't asleep, is tried at least this often. The
+// phone's tunnel takes a minute or two to settle after a wake or a network change,
+// and at the steady pace (reconnectDelay, up to 2 min) the box stayed offline long
+// after it could be reached again. Retries only run while the app is open (iOS
+// suspends it), so the pace costs nothing in the background.
+export const AWAY_RETRY_CAP_MS = 15_000;
+// ...for this long after it stopped answering. Past it the box is simply off, and
+// it gets the steady pace like one that sleeps.
+export const SETTLE_MS = 5 * 60_000;
+// The steady pace goes on past reconnectDelay's 2 min for a box that stays away:
+// every dial of a machine that is off makes the phone's tunnel look for it again,
+// for nothing. A tap on its card still reaches it at once.
+export const LONG_AWAY_DELAYS_MS = [5 * 60_000, 10 * 60_000];
+const STEADY_STEPS = 5; // reconnectDelay's own steps, up to its 2 min
+
+/** The pace for a box that sleeps or is off: reconnectDelay, then on to 10 min. */
+export function steadyDelay(attempt: number): number {
+	if (attempt < STEADY_STEPS) return reconnectDelay(attempt);
+	const i = Math.min(attempt - STEADY_STEPS, LONG_AWAY_DELAYS_MS.length - 1);
+	return LONG_AWAY_DELAYS_MS[i] ?? 600_000;
+}
 
 // One try at reaching a box. Every wait in it (the wake call, a dial, the gap
 // between dials) races `stopped`, so Cancel ends the try at once rather than after
@@ -107,7 +129,7 @@ export interface Waker {
 export interface LinkDeps {
 	fleet: Pick<Fleet, "attach" | "detach" | "remove">;
 	/** Open a box's socket (src/connection.ts); `onClose` fires when it drops on its own. */
-	dial(url: string, onClose: () => void): Promise<Connection>;
+	dial(url: string, onClose: () => void, box: SavedConnection): Promise<Connection>;
 	/** The saved boxes, in list order. A key not among them is off the list. */
 	boxes(): SavedConnection[];
 	/** Whether the privacy disclosure was accepted: nothing is dialled before it is. */
@@ -129,6 +151,8 @@ export interface LinkDeps {
 	onConnected(key: string, conn: Connection): Promise<void> | void;
 	/** Where every link stands, after each change. */
 	onLinks(links: Record<string, BoxLink>): void;
+	/** What happened to a box's link, for the phone's connection log (src/conn-log.ts). */
+	log?(key: string, event: string): void;
 	clock?: Clock;
 }
 
@@ -156,12 +180,18 @@ export interface Links {
 	holdAll(): void;
 	/** Back in the foreground: probe each socket, and try every box that isn't up. */
 	foreground(): void;
+	/** Before sending something that mustn't be lost (a new task): whether the box
+	 *  answers right now. A socket that doesn't is dropped, so the caller can reach
+	 *  the box again rather than send into a dead one. False when there is none. */
+	verify(key: string): Promise<boolean>;
 	/** Stop waiting for a box that's being woken. */
 	cancel(key: string): void;
 	/** Off the list: no more tries, its socket closed, off the board. */
 	forget(key: string): void;
 	/** Reach nothing (the demo): every socket closed, every try stopped. */
 	pause(): void;
+	/** Clear paused without triggering holdAll (safe on Fast Refresh remount). */
+	unpause(): void;
 	resume(): void;
 	/** A connection made elsewhere (the demo's), live from now. */
 	adopt(key: string, conn: Connection): void;
@@ -178,6 +208,8 @@ export function createLinks(deps: LinkDeps): Links {
 	const backoff = new Map<string, number>();
 	const timers = new Map<string, () => void>();
 	const lastWakeAt = new Map<string, number>();
+	// When each box's current run of failed tries began.
+	const awaySince = new Map<string, number>();
 	// Boxes whose wait Cancel stopped: not retried until a try is asked for again.
 	const stopped = new Set<string>();
 	let state: Record<string, BoxLink> = {};
@@ -194,14 +226,25 @@ export function createLinks(deps: LinkDeps): Links {
 		timers.delete(key);
 	};
 
-	// Soon, then at a steady pace (reconnectDelay). One someone waits on: sooner.
+	// Whether the box has been away long enough to count as off, not as settling.
+	const longAway = (key: string): boolean =>
+		clock.now() - (awaySince.get(key) ?? clock.now()) >= SETTLE_MS;
+
+	// Soon, then at a steady pace (steadyDelay): the pace for a box that sleeps,
+	// which no retry wakes. One that should be up is tried at least every
+	// AWAY_RETRY_CAP_MS while it may be settling (SETTLE_MS), and one someone waits
+	// on sooner still.
 	function retry(key: string): void {
 		if (paused || conns.has(key) || timers.has(key) || stopped.has(key) || !boxOf(key)) return;
 		const n = backoff.get(key) ?? 0;
 		backoff.set(key, n + 1);
+		if (n === 0) awaySince.set(key, clock.now());
 		const delay = deps.waitedOn(key)
 			? Math.min(WAITED_RETRY_CAP_MS, 1_000 * 2 ** n)
-			: reconnectDelay(n);
+			: state[key]?.asleep || longAway(key)
+				? steadyDelay(n)
+				: Math.min(AWAY_RETRY_CAP_MS, reconnectDelay(n));
+		deps.log?.(key, `next try in ${Math.round(delay / 1000)} s`);
 		timers.set(
 			key,
 			clock.after(delay, () => {
@@ -218,6 +261,12 @@ export function createLinks(deps: LinkDeps): Links {
 	async function reconnect(key: string, wakeNow = false): Promise<void> {
 		const box = boxOf(key);
 		if (!box || paused || !deps.consented() || conns.has(key)) return;
+		// Dialling this one wakes it (boxes.ts dialWakes): only for someone who wants it
+		// now, never a try in the background. It rests asleep on its card until then.
+		if (dialWakes(box) && !wakeNow && !deps.waitedOn(key)) {
+			set(key, (l) => ({ ...l, state: "down", asleep: true }));
+			return;
+		}
 		const stale = clock.now() - (lastWakeAt.get(key) ?? 0) >= REWAKE_MS;
 		// A box that said it's always on is woken only when asked for (wakeNow), never
 		// by a retry: a tap still can, should it have been put back to sleeping.
@@ -238,6 +287,7 @@ export function createLinks(deps: LinkDeps): Links {
 		const snap = deps.lastBoard(key);
 		deps.fleet.detach(key, snap ? { snapshot: snap, label: deps.labelOf(key) } : null);
 		set(key, (l) => ({ ...l, state: "down", error: CONNECTION_LOST, asleep: false }));
+		deps.log?.(key, "link dropped");
 		backoff.set(key, 0);
 		if (again) void reconnect(key);
 	}
@@ -275,6 +325,8 @@ export function createLinks(deps: LinkDeps): Links {
 		};
 		// The last failure stays until this try ends: the box is still away meanwhile.
 		set(key, (l) => ({ ...l, state: "connecting", asked: opts.wake === true, steps: [] }));
+		const began = clock.now();
+		deps.log?.(key, opts.wake ? "dialling (asked for)" : "dialling");
 		const step = (f: (steps: ConnectStep[]) => ConnectStep[]) =>
 			set(key, (l) => ({ ...l, steps: f(l.steps) }));
 		let stopTick: (() => void) | null = null;
@@ -289,7 +341,8 @@ export function createLinks(deps: LinkDeps): Links {
 			// Asked to wake a box this phone has nothing to wake it with (no provider, or
 			// no key or name for it): the one dial below is all there is, so a failure
 			// says why, on its card and on whatever waits on it.
-			if (opts.wake && !waker && box.sleeps !== false) {
+			// One that connecting wakes needs nothing more: the dial below is its wake.
+			if (opts.wake && !waker && box.sleeps !== false && !dialWakes(box)) {
 				cantWake = wakeable
 					? `${cantWakeReason(box)} Tap the box in Boxes to add it.`
 					: `${NO_PROVIDER_HINT} You can set it from the box's card in Boxes.`;
@@ -325,7 +378,11 @@ export function createLinks(deps: LinkDeps): Links {
 			for (;;) {
 				try {
 					// onClose: it dropped on its own (network flip, box restart, NAT reap).
-					const dialing = deps.dial(`ws://${box.host}:${box.port || "8787"}`, () => drop(key, c));
+					const dialing = deps.dial(
+						`ws://${box.host}:${box.port || "8787"}`,
+						() => drop(key, c),
+						box,
+					);
 					// One that answers after Cancel is closed: nothing waits for it now.
 					void dialing.then(
 						(late) => {
@@ -361,6 +418,7 @@ export function createLinks(deps: LinkDeps): Links {
 			if (opts.save) deps.save(box, opts.replaces);
 			conns.set(key, c);
 			deps.fleet.attach(key, c.rpc);
+			deps.log?.(key, `connected in ${clock.now() - began} ms`);
 			backoff.set(key, 0);
 			await deps.prepare?.(key, c);
 			const version = c.info.protocolVersion;
@@ -381,12 +439,16 @@ export function createLinks(deps: LinkDeps): Links {
 		} catch (err) {
 			if (paused || conns.has(key)) return conns.has(key);
 			// Cancel (or forget) has put the card where it belongs already.
-			if (attempt.cancelled) return false;
+			if (attempt.cancelled) {
+				deps.log?.(key, "dial cancelled");
+				return false;
+			}
 			// Another try at this box is still running (a tap waking it while a try
 			// from the background timed out): the card is that one's to show.
 			if ([...tries].some((a) => a !== attempt)) return false;
 			step(failActive);
 			const msg = err instanceof Error ? err.message : String(err);
+			deps.log?.(key, `dial failed after ${clock.now() - began} ms: ${msg}`);
 			// A locked box's refusal stays exact: the card offers a code field for it.
 			const said =
 				msg === NEEDS_PAIRING
@@ -403,7 +465,13 @@ export function createLinks(deps: LinkDeps): Links {
 				// Not answering when nobody woke it is what a box that sleeps does. A
 				// box that refused for pairing answered, so it isn't asleep. One someone
 				// asked for that this phone can't wake shows why instead.
-				asleep: wakeable && waker === null && cantWake === null && msg !== NEEDS_PAIRING,
+				// One that connecting wakes was woken by this try, so a failure is a failure.
+				asleep:
+					wakeable &&
+					!dialWakes(box) &&
+					waker === null &&
+					cantWake === null &&
+					msg !== NEEDS_PAIRING,
 				...(cantWake && msg !== NEEDS_PAIRING ? { wakeError: cantWake } : {}),
 			}));
 			return false;
@@ -439,22 +507,39 @@ export function createLinks(deps: LinkDeps): Links {
 		},
 		// The sockets iOS suspended in the background are usually dead with no close
 		// event, so each is probed and only redialled if the probe fails. Only a box
-		// someone waits on is woken.
+		// someone waits on is woken. A box that sleeps or has long been away, with its
+		// next try set, keeps its pace: the app comes to the front many times a minute
+		// (a banner, the app switcher), and each one used to dial every such box again.
 		foreground() {
 			if (paused) return;
 			for (const box of deps.boxes()) {
 				const key = boxKey(box);
 				if (attempts.has(key)) continue;
 				const c = conns.get(key);
+				const off = state[key]?.asleep || longAway(key);
+				if (!c && off && timers.has(key) && !deps.waitedOn(key)) continue;
 				void (async () => {
 					if (c) {
-						if (await c.ping()) return;
+						if (await c.ping()) {
+							deps.log?.(key, "foreground: socket answers");
+							return;
+						}
+						deps.log?.(key, "foreground: socket dead");
 						drop(key, c, false);
 					}
 					backoff.set(key, 0);
 					void reconnect(key, deps.waitedOn(key));
 				})();
 			}
+		},
+		async verify(key) {
+			const c = conns.get(key);
+			if (!c) return false;
+			if (await c.ping()) return true;
+			// Not tried again from here: the caller reaches it next, waking it if need be.
+			deps.log?.(key, "no answer before a send: socket dead");
+			drop(key, c, false);
+			return false;
 		},
 		cancel(key) {
 			const tries = attempts.get(key);
@@ -470,6 +555,7 @@ export function createLinks(deps: LinkDeps): Links {
 		forget(key) {
 			clearTimer(key);
 			backoff.delete(key);
+			awaySince.delete(key);
 			lastWakeAt.delete(key);
 			stopped.delete(key);
 			for (const a of attempts.get(key) ?? []) a.stop();
@@ -495,6 +581,9 @@ export function createLinks(deps: LinkDeps): Links {
 			conns.clear();
 			state = {};
 			deps.onLinks(state);
+		},
+		unpause() {
+			paused = false;
 		},
 		resume() {
 			paused = false;

@@ -5,7 +5,7 @@
 // it by address when its name doesn't resolve, and a way to delete it.
 import { hetznerProvider, type ProviderOptions } from "@ateam/protocol";
 import Feather from "@expo/vector-icons/Feather";
-import { useEffect, useRef, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import {
 	ActionSheetIOS,
 	ActivityIndicator,
@@ -21,6 +21,8 @@ import {
 	View,
 } from "react-native";
 import Svg, { Path } from "react-native-svg";
+import { sshAvailable } from "../modules/expo-ssh/src";
+import { onTailnet } from "../modules/expo-tailnet/src";
 import {
 	AGENT_CHOICES,
 	boxNameOf,
@@ -33,7 +35,9 @@ import {
 	TAILSCALE_KEYS_URL,
 } from "./create-box";
 import { shareMacApp } from "./mac-app";
+import { ProviderIcon } from "./ProviderIcon";
 import { PROVIDER_LOGOS } from "./provider-logos";
+import { PROVIDER_SETUPS, type ProviderSetup, type SSHSetup } from "./provider-setup";
 import { loadProviderAccount, saveProviderAccount } from "./storage";
 import { openTailscale, useTailnet } from "./tailnet";
 import { C, CONTENT_MAX } from "./theme";
@@ -93,6 +97,197 @@ function Help({ text, link, url }: { text: string; link: string; url: string }) 
 /** A row that opens the system's own list to choose from (the action sheet on iOS):
  *  an inline list of a dozen sizes was hard to scroll and to hit. Elsewhere, the list
  *  opens below the row. `detail` adds a word to each choice (its price). */
+/** The first step: where the box runs (src/provider-setup.ts), split into boxes
+ *  you can set up from this iPhone vs boxes that need a computer first. */
+function ProviderStep({ onPick }: { onPick: (p: ProviderSetup) => void }) {
+	const visible = PROVIDER_SETUPS.filter((p) => p.creates || p.computer || sshAvailable);
+	const fromPhone = visible.filter((p) => !p.computer);
+	const fromComputer = visible.filter((p) => p.computer);
+	const renderRow = (p: ProviderSetup) => (
+		<Pressable
+			key={p.id}
+			style={({ pressed }) => [styles.choice, styles.providerRow, pressed && styles.pressed]}
+			onPress={() => onPick(p)}
+			accessibilityRole="button"
+			accessibilityLabel={`${p.label}. ${p.body}`}
+		>
+			<ProviderIcon providerId={p.id} size={36} />
+			<View style={styles.choiceText}>
+				<Text style={styles.choiceTitle}>{p.label}</Text>
+				<Text style={styles.helpText}>{p.body}</Text>
+			</View>
+			<Feather name="chevron-right" size={16} color={C.muted} />
+		</Pressable>
+	);
+	return (
+		<View style={styles.column}>
+			<Text style={styles.intro}>
+				Where should your box run? Either way it gets Ateam and your coding agents.
+			</Text>
+			{fromPhone.length > 0 ? (
+				<>
+					<Text style={styles.eyebrow}>From this iPhone</Text>
+					<View style={styles.choices}>{fromPhone.map(renderRow)}</View>
+				</>
+			) : null}
+			{fromComputer.length > 0 ? (
+				<>
+					<Text style={styles.eyebrow}>Set up on a computer first</Text>
+					<View style={styles.choices}>{fromComputer.map(renderRow)}</View>
+				</>
+			) : null}
+		</View>
+	);
+}
+
+/** A provider set up from a computer, then reached over Tailscale (provider-setup.ts
+ *  `computer`): its guide, then the box by its tailnet address. */
+function ComputerSetup({
+	setup,
+	onScan,
+	onAdd,
+}: {
+	setup: ProviderSetup;
+	onScan: () => void;
+	onAdd: () => void;
+}) {
+	const tailnet = useTailnet();
+	const computer = setup.computer;
+	if (!computer) return null;
+	return (
+		<View style={styles.column}>
+			<View style={styles.providerHead}>
+				<ProviderIcon providerId={setup.id} size={36} />
+				<Text style={styles.title}>{setup.label}</Text>
+			</View>
+			<Text style={styles.intro}>{setup.body}</Text>
+			<View style={styles.card}>
+				<Text style={styles.stepBody}>
+					On a computer, run Ateam's installer to join it to your Tailscale network and print its
+					address and pairing code. The guide has the commands.
+				</Text>
+				<Pressable
+					style={({ pressed }) => [styles.stepLink, pressed && styles.pressed]}
+					onPress={() => void Linking.openURL(computer.guide)}
+					accessibilityRole="link"
+				>
+					<Text style={styles.stepLinkText}>Open the setup guide</Text>
+					<Feather name="external-link" size={14} color={C.ink} />
+				</Pressable>
+			</View>
+			{tailnet === false ? (
+				<Pressable onPress={openTailscale} hitSlop={6} accessibilityRole="button">
+					<Text style={styles.link}>Tailscale is off on this phone. Turn it on</Text>
+				</Pressable>
+			) : null}
+			<Pressable style={styles.primary} onPress={onAdd} accessibilityRole="button">
+				<Text style={styles.primaryText}>Add it by its tailnet address</Text>
+			</Pressable>
+			<Pressable style={styles.plain} onPress={onScan} hitSlop={8} accessibilityRole="button">
+				<Text style={styles.stepBack}>Added it in Ateam for Mac instead? Pair it</Text>
+			</Pressable>
+		</View>
+	);
+}
+
+/** A machine made at its provider: what to do there, one step at a time (side by
+ *  side they read as a choice between them), then on to SSH. */
+function ProviderSteps({ setup, onContinue }: { setup: ProviderSetup; onContinue: () => void }) {
+	const steps = setup.steps ?? [];
+	const [at, setAt] = useState(0);
+	const step = steps[at];
+	const last = at >= steps.length - 1;
+	return (
+		<View style={styles.column}>
+			<View style={styles.providerHead}>
+				<ProviderIcon providerId={setup.id} size={36} />
+				<Text style={styles.title}>{setup.label}</Text>
+			</View>
+			<Text style={styles.intro}>{setup.body}</Text>
+			{step ? (
+				<>
+					<Text style={styles.eyebrow}>
+						Step {at + 1} of {steps.length}
+					</Text>
+					<View style={styles.card}>
+						<Text style={styles.stepBody}>{step.text}</Text>
+						{step.link ? (
+							<Pressable
+								style={({ pressed }) => [styles.stepLink, pressed && styles.pressed]}
+								onPress={() => void Linking.openURL(step.link?.url ?? "")}
+								accessibilityRole="link"
+							>
+								<Text style={styles.stepLinkText}>{step.link.label}</Text>
+								<Feather name="external-link" size={14} color={C.ink} />
+							</Pressable>
+						) : null}
+					</View>
+				</>
+			) : null}
+			<Pressable
+				style={styles.primary}
+				onPress={() => (last ? onContinue() : setAt(at + 1))}
+				accessibilityRole="button"
+			>
+				<Text style={styles.primaryText}>{last ? "Connect over SSH" : "Next"}</Text>
+			</Pressable>
+			{at > 0 ? (
+				<Pressable onPress={() => setAt(at - 1)} hitSlop={8} accessibilityRole="button">
+					<Text style={styles.stepBack}>Previous step</Text>
+				</Pressable>
+			) : null}
+		</View>
+	);
+}
+
+/** How the phone will reach the box, chosen before it exists: it's in the box's
+ *  first-boot setup and its firewall. Each way is a card of its own, with why. */
+function ConnectionChoice({ value, onPick }: { value: string; onPick: (slug: string) => void }) {
+	const choices = [
+		{
+			slug: "tailscale",
+			title: "Tailscale",
+			body: "Recommended for security: the box takes nothing from the internet. Needs a Tailscale account.",
+		},
+		...(sshAvailable
+			? [
+					{
+						slug: "ssh",
+						title: "SSH",
+						body: "No Tailscale account needed. Only SSH is open, and only this phone's key logs in.",
+					},
+				]
+			: []),
+	];
+	return (
+		<View style={styles.choices} accessibilityRole="radiogroup">
+			{choices.map((c) => {
+				const on = c.slug === value;
+				return (
+					<Pressable
+						key={c.slug}
+						style={({ pressed }) => [
+							styles.choice,
+							on && styles.choiceOn,
+							pressed && styles.pressed,
+						]}
+						onPress={() => onPick(c.slug)}
+						accessibilityRole="radio"
+						accessibilityState={{ checked: on }}
+						accessibilityLabel={`${c.title}. ${c.body}`}
+					>
+						<Feather name={on ? "check-circle" : "circle"} size={18} color={on ? C.ink : C.faint} />
+						<View style={styles.choiceText}>
+							<Text style={styles.choiceTitle}>{c.title}</Text>
+							<Text style={styles.helpText}>{c.body}</Text>
+						</View>
+					</Pressable>
+				);
+			})}
+		</View>
+	);
+}
+
 function Picker<T extends { slug: string; label: string }>({
 	label,
 	items,
@@ -155,8 +350,8 @@ function Picker<T extends { slug: string; label: string }>({
 	);
 }
 
-/** Where else Ateam for Mac sets a box up (docs/providers), by their marks. Not boxd:
- *  the user keeps it unpromoted. The last circle is any machine reached over SSH. */
+/** Where else Ateam for Mac sets a box up (docs/providers), by their marks. Not boxd,
+ *  which has its own card on the first step. The last circle is any machine over SSH. */
 const MORE_PROVIDERS = ["sprites"];
 
 function LogoStack() {
@@ -199,11 +394,13 @@ function Step({ state, text }: { state: "done" | "active" | "waiting"; text: str
 }
 
 function Progress({
+	onVerify,
 	creation,
 	onReachAt,
 	onDelete,
 	onStartOver,
 }: {
+	onVerify: () => void;
 	creation: Creation;
 	onReachAt: (host: string) => void;
 	onDelete: () => void;
@@ -239,7 +436,11 @@ function Progress({
 				/>
 				<Step
 					state={creation.step === "done" ? "done" : "waiting"}
-					text="This phone connects to it over Tailscale"
+					text={
+						creation.box.ssh
+							? "This phone connects over SSH"
+							: "This phone connects to it over Tailscale"
+					}
 				/>
 			</View>
 
@@ -256,7 +457,19 @@ function Progress({
 				</Text>
 			) : null}
 
-			{installing ? (
+			{installing && creation.box.ssh && !creation.box.ssh.hostKey ? (
+				<Pressable
+					style={styles.primary}
+					disabled={creation.verifying || creation.deleting}
+					onPress={onVerify}
+					accessibilityRole="button"
+				>
+					<Text style={styles.primaryText}>
+						{creation.verifying ? "Checking SSH host…" : "Verify SSH host and connect"}
+					</Text>
+				</Pressable>
+			) : null}
+			{installing && !creation.box.ssh ? (
 				<View style={styles.card}>
 					<Text style={styles.helpText}>
 						Still not connecting? Find {creation.name} in the Tailscale app, copy its address, and
@@ -315,8 +528,8 @@ function Progress({
 			) : null}
 			{made ? (
 				<Text style={styles.note}>
-					Hetzner bills it until it's deleted, here or in Hetzner's console. Hetzner also emails you
-					a root password for it, which you won't need: the box is reached over your tailnet alone.
+					Hetzner bills it until it's deleted, here or in Hetzner's console. Keep access to your
+					provider account for recovery.
 				</Text>
 			) : null}
 		</View>
@@ -325,24 +538,49 @@ function Progress({
 
 export function CreateBoxScreen({
 	creation,
+	onVerify,
 	onCreate,
 	onReachAt,
 	onDelete,
 	onStartOver,
 	onBack,
+	onConnectOver,
+	onAddTailnet,
+	onScan,
+	scanner,
 }: {
+	onVerify: () => void;
 	creation: Creation | null;
 	onCreate: (spec: CreateSpec) => void;
 	onReachAt: (host: string) => void;
 	onDelete: () => void;
 	onStartOver: () => void;
 	onBack: () => void;
+	/** A machine made at a provider: the Add a box form, over SSH, set up for it. */
+	onConnectOver: (setup: SSHSetup) => void;
+	/** One set up from a computer: the form on Tailscale, with the provider that wakes it. */
+	onAddTailnet: (wakeProvider?: string) => void;
+	/** Scan the code Ateam for Mac shows (App's scanner). */
+	onScan: () => void;
+	/** The scanner, while it is open (App's, drawn by the screen showing). */
+	scanner: ReactNode;
 }) {
+	// Where it runs, picked on the first step; Hetzner's is the form below.
+	const [picked, setPicked] = useState<ProviderSetup | null>(null);
+	const pick = (p: ProviderSetup) => {
+		if (p.creates || p.steps || p.computer) setPicked(p);
+		else if (p.ssh) onConnectOver(p.ssh);
+	};
 	// A saved token is only ever held here, in a ref, never in render state.
 	const savedToken = useRef<string | null>(null);
 	const [tokenSaved, setTokenSaved] = useState(false);
 	const [token, setToken] = useState("");
 	const [tsKey, setTsKey] = useState("");
+	// SSH when this phone isn't on a tailnet: no Tailscale account or auth key to get
+	// first. Where the build can't tell, Tailscale as before.
+	const [network, setNetwork] = useState(() =>
+		sshAvailable && onTailnet() === false ? "ssh" : "tailscale",
+	);
 	const [name, setName] = useState(() => defaultBoxName(nameRandom));
 	const [options, setOptions] = useState<ProviderOptions | null>(null);
 	const [location, setLocation] = useState("");
@@ -404,13 +642,20 @@ export function CreateBoxScreen({
 	const browserSupported =
 		options?.serverTypes.find((s) => s.slug === size)?.architecture !== "arm";
 	const price = options && size && location ? priceLine(options, size, location) : null;
-	const ready = Boolean(savedToken.current && options && boxName && keyOk && size && location);
+	const ready = Boolean(
+		savedToken.current && options && boxName && (network === "ssh" || keyOk) && size && location,
+	);
 
 	return (
 		<View style={styles.root}>
 			<StatusBar barStyle="light-content" backgroundColor={C.bg} />
 			<View style={styles.navBar}>
-				<Pressable onPress={onBack} hitSlop={8} accessibilityRole="button">
+				{/* Back to the providers from one picked; off the page from the first step. */}
+				<Pressable
+					onPress={() => (picked && !creation ? setPicked(null) : onBack())}
+					hitSlop={8}
+					accessibilityRole="button"
+				>
 					<Text style={styles.backText}>‹ Back</Text>
 				</Pressable>
 				<Text style={styles.navTitle}>Create a box</Text>
@@ -422,17 +667,32 @@ export function CreateBoxScreen({
 			>
 				{creation ? (
 					<Progress
+						onVerify={onVerify}
 						creation={creation}
 						onReachAt={onReachAt}
 						onDelete={onDelete}
 						onStartOver={onStartOver}
 					/>
+				) : !picked ? (
+					<ProviderStep onPick={pick} />
+				) : picked.computer ? (
+					<ComputerSetup
+						setup={picked}
+						onScan={onScan}
+						onAdd={() => onAddTailnet(picked.computer?.wakeProvider)}
+					/>
+				) : !picked.creates ? (
+					<ProviderSteps
+						setup={picked}
+						onContinue={() => {
+							if (picked.ssh) onConnectOver(picked.ssh);
+						}}
+					/>
 				) : (
 					<View style={styles.column}>
 						<Text style={styles.intro}>
-							A server of your own on Hetzner Cloud. It sets itself up with Ateam, joins your
-							Tailscale network, and knows this phone. Then sign in to a coding agent on it, from
-							its terminal.
+							A server of your own on Hetzner Cloud. It installs Ateam and your coding agents.
+							Connect using Tailscale or a device SSH key, then sign in from its terminal.
 						</Text>
 
 						<Text style={styles.eyebrow}>Hetzner</Text>
@@ -465,25 +725,35 @@ export function CreateBoxScreen({
 							{problem ? <Text style={styles.errorText}>{problem}</Text> : null}
 						</View>
 
-						<Text style={styles.eyebrow}>Tailscale</Text>
-						<View style={styles.card}>
-							<Field
-								label="Auth key"
-								value={tsKey}
-								onChangeText={setTsKey}
-								placeholder="tskey-auth-…"
-								secure
-							/>
-							<Help
-								text="In Tailscale's admin console, Settings, Keys, Generate auth key. Leave Reusable off: the box can read its key back, so one that works once is safest. Turn on Pre-approved if your tailnet approves devices."
-								link="Open Tailscale's keys"
-								url={TAILSCALE_KEYS_URL}
-							/>
-							{tsKey.trim() && !keyOk ? (
-								<Text style={styles.errorText}>An auth key starts with tskey-auth-.</Text>
-							) : null}
-						</View>
-
+						<Text style={styles.eyebrow}>Connection</Text>
+						<ConnectionChoice value={network} onPick={setNetwork} />
+						{network === "ssh" ? (
+							<Text style={styles.helpText}>
+								Ateam generates the key on this phone and installs its public half on the server.
+								Keep your provider account for recovery if you lose this phone.
+							</Text>
+						) : (
+							<>
+								<Text style={styles.eyebrow}>Tailscale</Text>
+								<View style={styles.card}>
+									<Field
+										label="Auth key"
+										value={tsKey}
+										onChangeText={setTsKey}
+										placeholder="tskey-auth-…"
+										secure
+									/>
+									<Help
+										text="In Tailscale's admin console, Settings, Keys, Generate auth key. Leave Reusable off: the box can read its key back, so one that works once is safest. Turn on Pre-approved if your tailnet approves devices."
+										link="Open Tailscale's keys"
+										url={TAILSCALE_KEYS_URL}
+									/>
+									{tsKey.trim() && !keyOk ? (
+										<Text style={styles.errorText}>An auth key starts with tskey-auth-.</Text>
+									) : null}
+								</View>
+							</>
+						)}
 						{options ? (
 							<>
 								<Text style={styles.eyebrow}>Box</Text>
@@ -542,6 +812,7 @@ export function CreateBoxScreen({
 								const t = savedToken.current;
 								if (!t || !boxName) return;
 								onCreate({
+									network: network === "ssh" ? "ssh" : "tailscale",
 									token: t,
 									tailscaleAuthKey: tsKey.trim(),
 									name: boxName,
@@ -564,13 +835,14 @@ export function CreateBoxScreen({
 							style={({ pressed }) => [styles.more, pressed && styles.pressed]}
 							onPress={shareMacApp}
 							accessibilityRole="button"
-							accessibilityLabel="More ways to get a box: Ateam for Mac sets up any Linux machine you can reach over SSH"
+							accessibilityLabel="More ways to get a box"
 						>
 							<LogoStack />
 							<View style={styles.moreText}>
 								<Text style={styles.moreTitle}>More ways to get a box</Text>
 								<Text style={styles.moreBody}>
-									Ateam for Mac sets up any Linux machine you can reach over SSH.
+									Already have a Linux server? Use Add a box and choose SSH. Ateam for Mac can also
+									set up remote machines.
 								</Text>
 							</View>
 							<Feather name="chevron-right" size={16} color={C.muted} />
@@ -578,6 +850,7 @@ export function CreateBoxScreen({
 					</View>
 				)}
 			</ScrollView>
+			{scanner}
 		</View>
 	);
 }
@@ -629,6 +902,36 @@ const styles = StyleSheet.create({
 	optionText: { color: C.ink, fontSize: 14, flexShrink: 1 },
 	help: { gap: 6 },
 	helpText: { color: C.muted, fontSize: 13, lineHeight: 18 },
+	choices: { gap: 8 },
+	choice: {
+		flexDirection: "row",
+		alignItems: "flex-start",
+		gap: 12,
+		padding: 14,
+		borderRadius: 12,
+		borderWidth: 1,
+		borderColor: C.line,
+		backgroundColor: C.surface,
+	},
+	// The chosen card's edge, in white: the app's highlight colour (no accent hue).
+	choiceOn: { borderColor: C.ink },
+	choiceText: { flex: 1, gap: 3 },
+	choiceTitle: { color: C.ink, fontSize: 15, fontWeight: "600" },
+	providerRow: { alignItems: "center" },
+	providerHead: { flexDirection: "row", alignItems: "center", gap: 12 },
+	stepBody: { color: C.ink, fontSize: 15, lineHeight: 21 },
+	stepLink: {
+		flexDirection: "row",
+		alignItems: "center",
+		justifyContent: "center",
+		gap: 6,
+		height: 40,
+		borderRadius: 10,
+		borderWidth: 1,
+		borderColor: C.line,
+	},
+	stepLinkText: { color: C.ink, fontSize: 14, fontWeight: "600" },
+	stepBack: { color: C.muted, fontSize: 14, textAlign: "center" },
 	link: { color: C.ink, fontSize: 13, fontWeight: "600", textDecorationLine: "underline" },
 	savedRow: {
 		flexDirection: "row",

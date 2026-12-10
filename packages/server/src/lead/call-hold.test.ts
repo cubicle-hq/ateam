@@ -137,7 +137,7 @@ describe("a voice call holds the Lead's messages and answers for a tap", () => {
 		const { lead, tool, cards, did } = await setup();
 		try {
 			lead.setCall(true);
-			await tool("answer_question", { task: "t1", answer: "Yes" });
+			await tool("answer_question", { task: "t1", questionId: "q1", answer: "Yes" });
 			const card = cards()[0];
 			expect(card?.text).toBe('**Answer "fix login"?**\n\n> Push to main?\n\nAnswer: **Yes**');
 			await lead.permission(card?.id ?? "", "deny");
@@ -156,6 +156,23 @@ describe("a voice call holds the Lead's messages and answers for a tap", () => {
 			await tool("send_message", { task: "t1", message: "go" });
 			expect(did(CH.peersSendFromLead)).toBe(1);
 			expect(cards()).toEqual([]);
+		} finally {
+			lead.dispose();
+		}
+	});
+
+	it("preserves an explicit remaining call guard expiry instead of renewing for 90 s", async () => {
+		const { lead, tool, cards, did } = await setup();
+		try {
+			lead.setCall(true, Date.now() + 120);
+			expect(await tool("send_message", { task: "t1", message: "held" })).toContain(
+				"Held for the user's OK",
+			);
+			expect(did(CH.peersSendFromLead)).toBe(0);
+			await Bun.sleep(160);
+			await tool("send_message", { task: "t1", message: "expired" });
+			expect(did(CH.peersSendFromLead)).toBe(1);
+			expect(cards()).toHaveLength(1);
 		} finally {
 			lead.dispose();
 		}

@@ -35,6 +35,7 @@ export default defineConfig({
 		plugins: [
 			externalizeDepsPlugin({
 				exclude: [
+					"@cubicle-hq/sdk",
 					"@ateam/git-core",
 					"@ateam/db",
 					"@ateam/agents",

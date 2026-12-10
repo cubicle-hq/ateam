@@ -1,6 +1,7 @@
 import type { SessionHitDTO, TaskDTO } from "@ateam/protocol";
 import { Search, Sparkles, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { findTasks } from "../task-search";
 
 /**
  * The topbar search box and its results popover.
@@ -9,8 +10,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
  *   `#tag …`  filters the board and sidebar (see matchesTagQuery in App).
  *   anything  searches, and answers in this popover — never by hiding cards.
  *
- * Typing matches the tasks ALREADY IN THIS WINDOW — name, branch, description —
- * and nothing else. It costs a pass over an array, so there is nothing to
+ * Typing matches the tasks ALREADY IN THIS WINDOW — name, branch, summary,
+ * description, ranked by findTasks — and nothing else. It costs a pass over an
+ * array, so there is nothing to
  * debounce and nothing to cancel. Transcripts are deliberately not in that
  * path: reading a board's session history is hundreds of MB off disk, and
  * paying it per keystroke made the box the most expensive control in the app.
@@ -55,18 +57,14 @@ export function TaskSearch({
 	onOpenTask: (task: TaskDTO) => void;
 	onOpenSession: (hit: SessionHitDTO) => void;
 }) {
-	// The answer, the request in flight, the dismissal and the highlighted row are
-	// each stamped with the question they belong to, and read back only when that
-	// stamp still matches. Nothing has to be reset when the question changes: a
-	// stale stamp simply stops matching. The old version reset them from an
-	// effect keyed on `projectIds`, which the parent rebuilds every render — a
-	// fresh array re-ran the effect, the effect set state, the state re-rendered
-	// the parent. Derived state cannot spin that way.
+	// Results, requests and the highlighted row belong to a particular query and project scope.
 	const [answer, setAnswer] = useState<{ key: string; hits: SessionHitDTO[] } | null>(null);
 	const [pending, setPending] = useState<string | null>(null);
-	const [dismissed, setDismissed] = useState<string | null>(null);
+	const [engaged, setEngaged] = useState(false);
 	const [caret, setCaret] = useState<{ scope: string; index: number }>({ scope: "", index: 0 });
-	const boxRef = useRef<HTMLDivElement>(null);
+	const boxRef = useRef<HTMLElement>(null);
+	const inputRef = useRef<HTMLInputElement>(null);
+	const returnFocus = useRef<HTMLElement | null>(null);
 	// Only the newest ask may write results: a slower earlier answer arriving late
 	// would otherwise replace the one being read.
 	const latest = useRef(0);
@@ -77,12 +75,14 @@ export function TaskSearch({
 	const key = `${projectIds.join("\u0000")}\u0000${trimmed}`;
 	// A tag query is a filter, and the board is already showing its answer.
 	const isFilter = trimmed.startsWith("#");
-	const open = trimmed !== "" && !isFilter && dismissed !== key;
+	const open = engaged && trimmed !== "" && !isFilter;
 	const aiHits = answer?.key === key ? answer.hits : null;
 	const busy = pending === key;
 
 	const askAi = useCallback(async () => {
 		if (!trimmed || projectIds.length === 0 || pending === key) return;
+		// Keep keyboard focus in the search when its busy button is disabled.
+		inputRef.current?.focus();
 		const run = ++latest.current;
 		setPending(key);
 		try {
@@ -100,24 +100,14 @@ export function TaskSearch({
 	const rows = useMemo<Row[]>(() => {
 		if (!open) return [];
 		if (aiHits) return aiHits.map((hit) => sessionRow(hit, onOpenSession));
-		const needle = trimmed.toLowerCase();
-		const out: Row[] = [];
-		for (const task of tasks) {
-			if (out.length >= MAX_TASK_ROWS) break;
-			const matched =
-				task.name.toLowerCase().includes(needle) ||
-				task.branch.toLowerCase().includes(needle) ||
-				(task.description?.toLowerCase().includes(needle) ?? false);
-			if (!matched) continue;
-			out.push({
-				kind: "result",
-				key: task.id,
-				name: task.name,
-				subtitle: "",
-				meta: describeTask(task),
-				open: () => onOpenTask(task),
-			});
-		}
+		const out: Row[] = findTasks(tasks, trimmed, MAX_TASK_ROWS).map((task) => ({
+			kind: "result",
+			key: task.id,
+			name: task.name,
+			subtitle: "",
+			meta: describeTask(task),
+			open: () => onOpenTask(task),
+		}));
 		out.push({ kind: "ai" });
 		return out;
 	}, [open, aiHits, trimmed, tasks, describeTask, onOpenTask, onOpenSession]);
@@ -129,34 +119,64 @@ export function TaskSearch({
 	const cursor = Math.min(caret.scope === scope ? caret.index : 0, Math.max(0, rows.length - 1));
 	const moveCursor = (index: number) => setCaret({ scope, index });
 
-	useEffect(() => {
-		if (!open) return;
-		const onClick = (e: MouseEvent) => {
-			if (!boxRef.current?.contains(e.target as Node)) setDismissed(key);
-		};
-		document.addEventListener("mousedown", onClick);
-		return () => document.removeEventListener("mousedown", onClick);
-	}, [open, key]);
+	const dismiss = useCallback(() => {
+		setEngaged(false);
+		if (!isFilter) onQuery("");
+	}, [isFilter, onQuery]);
 
-	// Opening a result ends the search: the box is a way to GET somewhere, and
-	// once you are there the words you got there with are stale. Leaving them
-	// behind left a query sitting in the box that reopened its own popover the
-	// next time the box took focus, which is the window coming back from the
-	// background as often as it is you.
-	//
-	// A `#tag` query is the exception and needs no code: it filters the board
-	// rather than listing results, so it has no row to activate.
+	useEffect(() => {
+		if (!engaged) return;
+		const outside = (e: PointerEvent) => {
+			if (!boxRef.current?.contains(e.target as Node)) dismiss();
+		};
+		document.addEventListener("pointerdown", outside, true);
+		window.addEventListener("blur", dismiss);
+		return () => {
+			document.removeEventListener("pointerdown", outside, true);
+			window.removeEventListener("blur", dismiss);
+		};
+	}, [engaged, dismiss]);
+
+	useEffect(() => {
+		const onKey = (e: KeyboardEvent) => {
+			const inSearch = boxRef.current?.contains(document.activeElement);
+			const find =
+				e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f";
+			if (!find && !(inSearch && e.key === "Escape")) return;
+			if (
+				document.querySelector('.overlay, [role="dialog"]') ||
+				document.activeElement?.closest(".settings")
+			)
+				return;
+			e.preventDefault();
+			e.stopPropagation();
+			if (e.repeat) return;
+			if (inSearch && (engaged || !find)) {
+				dismiss();
+				if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+				returnFocus.current?.focus();
+			} else {
+				const previous = document.activeElement;
+				if (!inSearch && previous instanceof HTMLElement) returnFocus.current = previous;
+				setEngaged(true);
+				inputRef.current?.focus();
+				inputRef.current?.select();
+			}
+		};
+		// Capture before the focused xterm can consume the shortcut.
+		window.addEventListener("keydown", onKey, true);
+		return () => window.removeEventListener("keydown", onKey, true);
+	}, [engaged, dismiss]);
+
 	const activate = (row: Row) => {
 		if (row.kind === "ai") return void askAi();
+		dismiss();
+		inputRef.current?.blur();
 		row.open();
-		onQuery("");
 	};
 
 	const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-		if (e.key === "Escape" && open) {
-			e.preventDefault();
-			setDismissed(key);
-		} else if (e.key === "Enter") {
+		if (e.key === "Enter") {
 			e.preventDefault();
 			const row = rows[cursor];
 			if (row) activate(row);
@@ -168,34 +188,43 @@ export function TaskSearch({
 	};
 
 	return (
-		<div className="task-search" ref={boxRef}>
+		<search
+			className="task-search"
+			ref={boxRef}
+			onFocus={(e) => {
+				if (e.relatedTarget instanceof HTMLElement && !e.currentTarget.contains(e.relatedTarget))
+					returnFocus.current = e.relatedTarget;
+			}}
+			onBlur={(e) => {
+				if (!e.currentTarget.contains(e.relatedTarget)) dismiss();
+			}}
+		>
 			<Search size={14} strokeWidth={1.75} />
 			<input
+				ref={inputRef}
 				type="text"
 				placeholder="Search tasks…"
 				value={query}
 				onChange={(e) => {
-					// Typing is always a request to see results, and it also stops a
-					// dismissal outliving its question: `dismissed` holds a query, so
-					// Escape on "foo" would otherwise still be suppressing the popover
-					// when "foo" is typed again an hour later.
-					setDismissed(null);
+					setEngaged(true);
 					onQuery(e.target.value);
 				}}
 				onKeyDown={onKeyDown}
-				// Clicking back into a box you dismissed brings its results back —
-				// but on the POINTER, not on focus. Focus arrives unbidden when the
-				// OS hands the window back and the browser restores it to whatever
-				// held it last, and reopening then is the app talking over you.
-				onPointerDown={() => setDismissed(null)}
+				// The OS can restore focus when the window returns. Only a user action opens search.
+				onPointerDown={() => setEngaged(true)}
+				aria-keyshortcuts="Meta+f"
 				aria-label="Search tasks"
+				title="Search tasks (⌘F)"
 			/>
 			{query && (
 				<button
 					type="button"
 					className="ts-clear"
 					aria-label="Clear search"
-					onClick={() => onQuery("")}
+					onClick={() => {
+						inputRef.current?.focus();
+						onQuery("");
+					}}
 				>
 					<X size={13} strokeWidth={2} />
 				</button>
@@ -241,7 +270,7 @@ export function TaskSearch({
 					)}
 				</div>
 			)}
-		</div>
+		</search>
 	);
 }
 

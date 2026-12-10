@@ -14,7 +14,7 @@ import {
 	removeCubicleSshConfig,
 	validateCubicleSpec,
 } from "./cubicle";
-import { CubicleTunnelError, type Tunnel } from "./cubicle-tunnel";
+import type { Tunnel } from "./cubicle-tunnel";
 
 describe("Cubicle creation", () => {
 	test("rejects unsafe names and unsupported resources before provisioning", () => {
@@ -96,7 +96,7 @@ function harness(
 			calls.push({ url, init });
 			const next = replies.shift();
 			if (!next) throw new Error(`unexpected call ${url}`);
-			return next(url, init);
+			return next(String(url), init);
 		}) as unknown as typeof fetch,
 	});
 	return { cubicle, calls, opened, saved: () => saved };
@@ -250,20 +250,11 @@ test("a removed Box takes its SSH entry with it and leaves the rest", () => {
 	expect(removeCubicleSshConfig(original, "dries/demo", "cb-dries-demo")).toBe(original);
 });
 
-test("a private network that cannot be repaired stops provisioning before any Box exists", async () => {
-	const h = harness(
-		[
-			() =>
-				json(200, { identity: "acme/ateam-1", orgs: [{ name: "acme", boxCreateAllowed: true }] }),
-			() => json(200, []),
-		],
-		undefined,
-		{
-			ensure: async () => {
-				throw new CubicleTunnelError("helper_down", "helper is not responding");
-			},
-		},
-	);
+test("creation refused for the org allocates no box", async () => {
+	const h = harness([
+		() => json(200, { orgs: [{ name: "acme", boxCreateAllowed: false }] }),
+		() => json(200, { items: [], next: null }),
+	]);
 	h.saved().cubicle = {
 		api: cubicleApi(),
 		token: "test-key",
@@ -272,27 +263,28 @@ test("a private network that cannot be repaired stops provisioning before any Bo
 	};
 	await expect(
 		h.cubicle.provision({ provider: "cubicle", name: "demo", region: "", size: "2" }, () => {}),
-	).rejects.toThrow("network helper stopped running");
+	).rejects.toThrow("not enabled");
 	expect(h.calls.some((call) => call.init.method === "POST")).toBe(false);
 });
 
 test("gold image capture waits for a stopped box and a completed snapshot operation", async () => {
 	const h = harness([
-		() => json(200, [{ id: "box1", name: "gold-builder" }]),
 		(url) => {
-			expect(url).toEndWith("/v1/boxes/box1/stop");
-			return json(202, {});
+			expect(decodeURIComponent(url)).toEndWith("/v1/boxes/acme/gold-builder/pause");
+			return json(200, { id: "box1", state: "pausing" });
 		},
-		() => json(200, { state: "stopping" }),
-		() => json(200, { state: "stopped" }),
+		() => json(200, { state: "paused", memorySaved: false }),
 		(url, init) => {
-			expect(url).toEndWith("/v1/boxes/box1/snapshots");
+			expect(decodeURIComponent(url)).toEndWith("/v1/boxes/acme/gold-builder/snapshots");
 			expect(JSON.parse(String(init.body))).toEqual({ name: "gold-key" });
-			return json(202, { id: "operation1" });
+			return json(202, {
+				id: "image1",
+				name: "gold-key",
+				box: { name: "gold-builder" },
+				state: "pending",
+			});
 		},
-		() => json(200, { state: "running" }),
-		() => json(200, { state: "done" }),
-		() => json(200, [{ id: "image1", name: "gold-key" }]),
+		() => json(200, { id: "image1", state: "complete" }),
 	]);
 	h.saved().cubicle = {
 		api: cubicleApi(),

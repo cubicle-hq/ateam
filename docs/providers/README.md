@@ -18,8 +18,16 @@ That makes the recipe the same everywhere:
    into an agent CLI once: `ssh -t <alias> claude`.
    - **No Mac?** Ateam Go's first screen has two ways to a box: **Pair with your Mac**
      (on the Mac, Settings → Boxes → **Pair your iPhone** shows one code for every box
-     it holds), or **Create a box here** on Hetzner ([how](hetzner.md#create-a-box)).
-     A box made by hand with the installer's `--tailscale` is added by its address.
+     it holds), or **Create a box here**, which asks where it runs: Hetzner, created
+     from the phone ([how](hetzner.md#create-a-box)), boxd ([how](boxd.md#ios)),
+     Sprites and exe.dev (set up from a computer, then added by their tailnet address;
+     their cards link to [sprites.md](sprites.md#ios) and [exe-dev.md](exe-dev.md#ios),
+     so keep those sections current), or another server. A Linux server of your own is added over SSH (also from **I
+     already have a box**): the
+     phone installs Ateam on it (as root, it first makes an `ateam` user that logs in
+     with a key on the phone), then **Finish setting up** installs and signs in to a
+     coding agent. A box made by hand with the installer's `--tailscale` is added by its
+     address.
 4. For Ateam Go, **Set up phone access** under the page's Access, or run the
    installer on the box with `--tailscale`. The box joins your tailnet and opens its
    network port there:
@@ -45,6 +53,7 @@ all. That's what the pages here record.
 | [boxd](boxd.md) | persistent KVM microVMs, driven by their CLI | ✅ via boxd's SSH proxy | ✅ Set up phone access, or `--tailscale` ([how](boxd.md#ios)) | ✅ and the phone wakes it ([how](boxd.md#sleep-and-wake)) |
 | [Sprites](sprites.md) | persistent hardware-isolated microVMs on Fly.io | ✅ via sshd and `sprite proxy` | ✅ Set up phone access, or `--tailscale` ([how](sprites.md#ios)) | ✅ and the phone wakes it; a loop keeps it awake ([how](sprites.md#sleeping)) |
 | [exe.dev](exe-dev.md) | persistent VMs sharing a flat-priced CPU/RAM pool | ✅ over exe.dev's SSH proxy | ✅ Set up phone access, or `--tailscale` ([how](exe-dev.md#ios)) | no: always on, billed flat |
+| [Ubicloud](https://www.ubicloud.com/use-cases/ubicloud-compute) | VPS provisioned in the Ubicloud console | ✅ over SSH | WebSocket pairing verified over SSH. iPhone over Tailscale untested. | no: stopped VMs still bill |
 
 Any other VPS (EC2, a home server, …) works the same way as Hetzner without a page
 of its own — see [`../online-ateam.md`](../online-ateam.md), the reference
@@ -128,7 +137,8 @@ The default on any box is the first: a [fine-grained
 token](sprites.md#github-credentials) limited to the org and repos the box works on,
 with Contents, Pull requests and Issues set to read and write, Commit statuses set to
 read (the merge queue waits on CI, and CI that reports commit statuses is hidden from
-a token without it on a private repo), and Workflows left off, since an agent that
+a token without it on a private repo), Actions set to read (so an agent can read a
+failed run's logs), and Workflows left off, since an agent that
 can edit `.github/workflows` can reach the repo's Actions secrets.
 
 Connect it from Ateam rather than a terminal: the box's page in **Settings → Boxes** on the
@@ -148,6 +158,34 @@ login`'s, a classic one, a provider's), and checks the box can push to a repo be
 cloning it there. The token never travels back from the box. Two weeks before it
 expires, the box's GitHub section says so and opens the form for its replacement, so
 a box doesn't stop pushing mid-task on the day it lapses.
+
+## Open Ateam Go from your page (a link for providers)
+
+A provider can open Ateam Go with **Add a box** filled in for one of its machines, the
+way boxd's phone page opens Termius:
+
+```
+ateamgo://ssh?host=<host>&port=<port>&user=<user>&provider=<id>
+```
+
+| Parameter | | |
+|---|---|---|
+| `host` | required | The machine's SSH host: a name, an IPv4 address, or an IPv6 one in brackets. |
+| `port` | optional | Its SSH port. Left out, Ateam Go uses 22, or leaves it to be typed for a provider whose machines each have their own. |
+| `user` | optional | The login. Left out: the provider's own (`boxd` for boxd), else `root`. |
+| `provider` | optional | An id Ateam Go knows (`boxd`), for its hints: what the password is called and where it comes from. Any other id is treated as a plain server. |
+
+Values are URL-encoded; a link that doesn't parse opens nothing. Example:
+`ateamgo://ssh?host=my-box.boxd.sh&port=12836&user=boxd&provider=boxd`.
+
+**Never put a password or token in the link.** Whatever opens a link can read it, and
+it lands in browser history. Copy it to the clipboard on the same tap instead, as boxd
+does for Termius; the user pastes it into the password field. Ateam Go reads nothing
+else from the link: it fills in the form with a note to check the host, and nothing
+connects until the user taps **Connect**, whose first connection asks them to trust
+the machine's host key. On a phone without Ateam Go the link opens nothing, so offer
+it next to your other SSH apps rather than in place of them. The parser is
+`apps/mobile/src/ssh-link.ts`.
 
 ## Adding a provider
 

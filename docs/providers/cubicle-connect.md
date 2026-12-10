@@ -4,19 +4,12 @@
 Ateam receives a dedicated application credential. The desktop implementation
 is in `apps/desktop/src/main/cubicle.ts`.
 
-- Cubicle spec and full reference: `cubicle_core/docs/APPLICATIONS.md` (Cubicle commit
-  `5a741ec`, Linear CB-26).
-- **Live on staging and production:** production (`https://api.cubicle.sh`) is the
-  desktop default. Set `ATEAM_CUBICLE_API_URL=https://controller-staging.tailc41a49.ts.net`
-  to test against staging.
+The desktop defaults to the staging controller and uses the SDK packaged with the app.
 
 ## Connection flow
 
-1. `POST {API}/v1/auth/device` with `{ "clientId": "ateam" }`. Optional
-   `"scope": [...]` to ask for other permissions; the default is
-   `boxes:read, boxes:create, boxes:power, ssh, connect`. Also available on request:
-   `boxes:resize`, `boxes:exec`, `boxes:snapshot`, `boxes:delete`.
-   The response is `{ deviceCode, userCode, verificationUriComplete, interval, expiresIn }`.
+1. Ateam starts a device request at `POST /v1/auth/device` for client `ateam`. It requests `boxes:read`, `boxes:write`, `boxes:exec`, `boxes:connect` and `boxes:delete`.
+
 2. Show `userCode` in the app, then open `verificationUriComplete` with
    `shell.openExternal`. The person signs in to the Cubicle Dashboard, picks the
    organization and selects **Authorize Ateam**. Approving needs the owner or admin role in
@@ -29,10 +22,7 @@ is in `apps/desktop/src/main/cubicle.ts`.
 5. Use `Authorization: Bearer <token>` for every Cubicle call. `GET /v1/me` returns
    `apiKey.connection` and the one organization in `orgs` (with `boxCreateAllowed`).
 
-Ateam requests the default scopes plus `boxes:snapshot` (images) and `boxes:delete`
-(a task's Box is removed with its task, and a Box whose setup failed is removed at
-once). After saving the approved
-connection, the desktop checks for its reusable image and starts a build when one
+After saving the approved connection, the desktop checks for its reusable image and starts a build when one
 is missing. This runs in the main process while the connection form displays progress.
 
 An agent can start the same flow; the person still approves it in the browser.
@@ -50,23 +40,9 @@ An agent can start the same flow; the person still approves it in the browser.
 | `insufficient_permission` | A route needs an ungranted permission (403); `detail.required` names it | Ask to reconnect with that scope |
 | `api_key_not_allowed`     | A route applications can never use   | Bug in Ateam; do not retry                                   |
 
-## Cubicle API and tunnel calls
+## Provisioning
 
-| Equivalent CLI operation                | What Ateam calls with the connection token                               |
-| ----------------------------------------- | ---------------------------------------------------------------------- |
-| `cubicle whoami --json`                   | `GET /v1/me`. The organization is fixed: `connection.org.name`.         |
-| `cubicle boxes list --org X --json`       | `GET /v1/orgs/{org}/boxes`                                             |
-| `cubicle boxes create ...`                | `POST /v1/orgs/{org}/boxes` `{ name, vcpus, memoryMiB, diskGiB }` with an `Idempotency-Key` header; poll `GET /v1/boxes/{id}` |
-| `cubicle boxes start`                     | `POST /v1/boxes/{id}/start`                                            |
-| `cubicle keys list/add`                   | `GET /v1/keys`, `POST /v1/keys` `{ publicKey: "ssh-ed25519 ..." }`      |
-| `cubicle connect`, `cubicle ssh-config`   | The same CLI commands with env `CB_CLI_API_URL={API}` and `CB_CLI_API_KEY={token}` |
-
-The tunnel needs Cubicle's root network helper. Ateam installs it, and reinstalls it
-when it stops answering, by running the bundled CLI's `scripts/tunnel.sh install`
-behind a macOS administrator prompt. It only prompts while a person is waiting for
-a Box, never from a background reconnect. `cubicle tunnel status` reports
-`installed` even when the helper is not running, so Ateam decides from
-`cubicle connect` itself.
+The staging SDK handles box creation, golden forks, pause, snapshots and key registration. The desktop uses the SSH gateway reported by the SDK, with a per-box identity and OpenSSH host key checks. For deployments without an SSH gateway it uses the CLI tunnel and pinned configuration.
 
 ## Behaviour to know
 

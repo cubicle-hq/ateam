@@ -38,21 +38,27 @@ import {
 	filled,
 	type GithubAccessDTO,
 	INSTALL_SH_URL,
+	LEARN_FROM,
 	NEEDS_PAIRING,
 	type PairingGrantDTO,
 	type PairingInviteDTO,
 	type PairingStatusDTO,
 	PROTOCOL_VERSION,
 	type ProjectDTO,
+	type ProxyCheck,
+	type ProxyPatch,
+	type ProxyStatus,
 	providerById,
 	type RepoAccessDTO,
 	type RpcClient,
 	reconnectDelay,
 	relabelActive,
 	reportedWake,
+	type ServerEndTransport,
 	type SettingsResult,
 	type SystemInfo,
 	type TaskDTO,
+	splitClientTransport,
 	takeSnapshot,
 	tolerantRpc,
 	type WakeAdapter,
@@ -69,7 +75,6 @@ import {
 	boxSnapshotOf,
 	boxWakeOf,
 	buildCloudInit,
-	type ConnectionDTO,
 	currentDecisionModel,
 	describeSshFailure,
 	type Engine,
@@ -92,6 +97,7 @@ import {
 } from "@ateam/server";
 import { app, ipcMain, shell, type WebContents } from "electron";
 import WebSocket from "ws";
+import { prepareDesktopViewer, openDesktopViewer } from "./cubicle-desktop";
 import boxDesktopInstaller from "../../../../packages/server/scripts/install-browser.sh?raw";
 import {
 	type BoxReadiness,
@@ -106,6 +112,7 @@ import {
 	type CubicleTaskResult,
 	type GrammarJudgeIssue,
 	HOST_CH,
+	type HostConnection,
 	type HostStatus,
 	type InstallAgentResult,
 	type InstallLogEvent,
@@ -134,9 +141,9 @@ import {
 	writeSshConfigEntry,
 } from "./box-setup";
 import { boxForwardFlags, browserLocalPort, editorLocalPort } from "./box-tunnel";
-import { pairLinkOf, phonePairLinkOf } from "./cross-box-plan";
+import { friendlyBoxName, linkUrlOf, pairLinkOf, phonePairLinkOf } from "./cross-box-plan";
 import { CUBICLE_TASK_SCOPE, type Cubicle, createCubicle } from "./cubicle";
-import { configureCubicleAgent, loadCubicleAgentAuth } from "./cubicle-agent";
+import { configureCubicleAgent, loadCubicleAgentAuth, prepareOpenCode } from "./cubicle-agent";
 import { createCubicleImageCache } from "./cubicle-gold";
 import { cubicleListenersCommand, parseCubicleListeners } from "./cubicle-preview";
 import { closeCubiclePreviewBrowser, openCubiclePreviewBrowser } from "./cubicle-preview-browser";
@@ -221,7 +228,7 @@ const FORWARDED: { event: BackendEvent; channel: string }[] = [
 export interface Host {
 	/** The stable indirection the IPC bridge registers against once. */
 	readonly router: Router;
-	list(): Promise<ConnectionDTO[]>;
+	list(): Promise<HostConnection[]>;
 	connect(alias: string | null, healed?: boolean, opts?: ConnectOptions): Promise<HostStatus>;
 	disconnect(alias: string): void;
 	/** Remove a box from the connections list (disconnecting it first if held). */
@@ -239,11 +246,12 @@ export interface Host {
 	editorUrl(taskId: string): Promise<{ url: string } | { needsInstall: true }>;
 	/** Resolve the URL THIS client loads for a box task's browser (noVNC, signed
 	 *  in), over the ssh forward or the tailnet endpoint. */
-	browserUrl(taskId: string): Promise<{ url: string }>;
+	browserUrl(taskId: string, terminalId?: string): Promise<{ url: string }>;
 	installBoxDesktop(taskId: string): Promise<void>;
 	/** Connect the box if needed, then clone+register a repo ON it (from its remote URL). */
 	provision(alias: string, input: { cloneUrl: string }): Promise<ProjectDTO>;
 	createCubicleTask(input: CubicleTaskInput): Promise<CubicleTaskResult>;
+	openCubicleDesktop(owner: WebContents, taskId: string): Promise<{ url: string }>;
 	listCubiclePorts(taskId: string): Promise<number[]>;
 	openCubiclePreview(owner: WebContents, taskId: string, port: number): Promise<{ url: string }>;
 	/** Install the ateam engine on a reachable SSH box (idempotent), streaming the
@@ -267,6 +275,10 @@ export interface Host {
 	dotfilesStatus(alias: string): Promise<DotfilesStatus>;
 	prepareDotfiles(alias: string, config: DotfilesConfig): Promise<DotfilesPlan>;
 	applyDotfiles(alias: string, planId: string): Promise<DotfilesStatus>;
+	/** A connected box's own proxy (v39). The address goes to the box once and never comes back. */
+	proxyStatus(alias: string): Promise<ProxyStatus>;
+	updateProxy(alias: string, patch: ProxyPatch): Promise<ProxyStatus>;
+	checkProxy(alias: string): Promise<ProxyCheck>;
 	/** A connected box's GitHub access: what its gh and git sign in with. */
 	githubAccess(alias: string): Promise<GithubAccessDTO>;
 	/** Hand a connected box a GitHub token; answers its new access. The token never comes back. */
@@ -279,12 +291,13 @@ export interface Host {
 	/** Which provisioning secrets are saved (booleans, never the values). */
 	secretsStatus(): SecretsStatus;
 	/** Persist provider credentials (encrypted). Returns the new saved-status. */
-	saveSecrets(patch: { hetznerToken?: string; tailscaleAuthKey?: string }): SecretsStatus;
+	saveSecrets(patch: { hetznerToken?: string; tailscaleAuthKey?: string; fireworksApiKey?: string }): SecretsStatus;
 	/** The provider's real regions + sizes for the given token (or the saved one). */
 	providerOptions(token?: string): Promise<ProviderOptions>;
 	/** Connect Cubicle: Ateam's own key for one Cubicle organization. */
 	readonly cubicle: Cubicle;
 	cubicleStatus(retryImage?: boolean): Promise<CubicleStatus>;
+	cubicleProjectPrepare(projectId: string): Promise<void>;
 	cubicleProjectStatus(projectId: string): Promise<CubicleProjectStatus>;
 	cubicleProjectSave(projectId: string): Promise<CubicleProjectStatus>;
 	/** Which wake providers have a key saved on this Mac. */
@@ -308,16 +321,29 @@ export interface Host {
 	pairingInvite(alias: string): Promise<PairingInviteDTO & { link: string | null }>;
 	pairingRevoke(alias: string, id: string): Promise<PairingStatusDTO>;
 	pairingLock(alias: string): Promise<PairingStatusDTO>;
-	phonePairing(): Promise<PhonePairing>;
+	phonePairing(aliases?: string[]): Promise<PhonePairing>;
 }
 
 /** A held box's own wire (Host.boxLink). */
 export interface BoxLink {
+	supportsSharedBrowser?: true;
+	/** A stable witness for this engine, when the handshake supplied one. */
+	identity?: string;
 	rpc: RpcClient;
+	supportsLeadRole?: true;
+	supportsMainChat?: true;
+	supportsMainChatControl?: true;
 	version: number;
 	/** Where its network port listens, as its hello said (v30), or null. */
 	wsAddr: string | null;
+	/** The serving end of the session the box opens back down this connection
+	 *  (duplex.ts), for this Mac's tasks to join its links (mac-link.ts). */
+	back: ServerEndTransport;
 }
+
+/** What this Mac is called on a box: its pairing there, and its tasks in the
+ *  box's links. */
+export const macLabel = () => hostname().replace(/\.local$/, "") || "Mac";
 export type BoxChange = "held" | "released" | "forgotten";
 
 export interface HostDeps {
@@ -372,6 +398,14 @@ export function createHost({ localEngine, broadcast }: HostDeps): Host {
 	const offline = new Map<string, Backend>();
 	// Boxes the user disconnected: left alone, not reconnected.
 	const parked = new Set<string>();
+	// SSH completes in install(). A self-update acknowledges before the engine exits,
+	// so keep it visible until the next handshake, or give the user control back.
+	const updates = new Map<string, ReturnType<typeof setTimeout> | null>();
+	function clearUpdate(alias: string) {
+		const timer = updates.get(alias);
+		if (timer) clearTimeout(timer);
+		updates.delete(alias);
+	}
 	// alias → the pending reconnect, and how many have failed in a row.
 	const reconnects = new Map<string, ReturnType<typeof setTimeout>>();
 	const attempts = new Map<string, number>();
@@ -393,7 +427,13 @@ export function createHost({ localEngine, broadcast }: HostDeps): Host {
 
 	function bindEvents(backend: Backend): () => void {
 		const offs = FORWARDED.map(({ event, channel }) =>
-			backend.on(event, (payload) => broadcast(channel, payload)),
+			backend.on(event, (payload) => {
+				// A task made on a box after the board read its project (from the phone,
+				// a loop, the Lead) reaches the board only through this push. Learned
+				// first, so opening it reaches the box and not this Mac's engine.
+				if (LEARN_FROM.has(event)) agg.learn(backend, payload);
+				broadcast(channel, payload);
+			}),
 		);
 		return () => {
 			for (const off of offs) off();
@@ -573,7 +613,14 @@ export function createHost({ localEngine, broadcast }: HostDeps): Host {
 	 * (electron 34.5.8 → node 20.19.1), which has no global WebSocket — the
 	 * renderer and the phone do, the main process doesn't.
 	 */
-	function openTransport(
+	function openTransport(alias: string, wire: HostTransport | null) {
+		const wired = openWire(alias, wire);
+		// The box may call back down this same connection (mac-link.ts).
+		const { main, back } = splitClientTransport(wired.transport);
+		return { ...wired, transport: main, back };
+	}
+
+	function openWire(
 		alias: string,
 		wire: HostTransport | null,
 	): { transport: ClientTransport; close(): void; stderr?: (ms?: number) => Promise<string> } {
@@ -723,7 +770,18 @@ export function createHost({ localEngine, broadcast }: HostDeps): Host {
 		);
 		infos.set(alias, info); // cached before the backend is reachable — statusOf's invariant
 		backends.set(alias, backend);
-		links.set(alias, { rpc, version: info.protocolVersion, wsAddr: info.wsAddr ?? null });
+		if (updates.get(alias)) clearUpdate(alias);
+		links.set(alias, {
+			rpc,
+			supportsLeadRole: info.supportsLeadRole,
+			supportsMainChat: info.supportsMainChat,
+			supportsMainChatControl: info.supportsMainChatControl,
+			version: info.protocolVersion,
+			identity: info.installationId ?? info.pairing?.device,
+			supportsSharedBrowser: info.supportsSharedBrowser,
+			wsAddr: info.wsAddr ?? null,
+			back: client.back,
+		});
 		// The live aggregate now fans out to it too. If its board was being served
 		// offline, the engine takes that place, and the ids already on screen with it.
 		const stand = offline.get(alias);
@@ -786,7 +844,7 @@ export function createHost({ localEngine, broadcast }: HostDeps): Host {
 		wire: HostTransport | null,
 		opts: ConnectOptions,
 	): Promise<{
-		client: { transport: ClientTransport; close(): void };
+		client: { transport: ClientTransport; back: ServerEndTransport; close(): void };
 		rpc: RpcClient;
 		info: SystemInfo;
 	}> {
@@ -905,6 +963,10 @@ export function createHost({ localEngine, broadcast }: HostDeps): Host {
 
 	/** The user let go of a box: drop it and leave it be until they connect again. */
 	function disconnect(alias: string): void {
+		if (updates.get(alias)) {
+			clearUpdate(alias);
+			if (!backends.has(alias)) broadcastConnections();
+		}
 		parked.add(alias);
 		cancelReconnect(alias);
 		release(alias);
@@ -1046,6 +1108,10 @@ export function createHost({ localEngine, broadcast }: HostDeps): Host {
 	}
 
 	function forget(alias: string): void {
+		const pair = readSettings().settings.client.leadPair;
+		if (pair && (pair.fallback === alias || (!pair.mac && pair.main === alias)))
+			throw new Error("Remove the Lead fallback before forgetting a machine in the pair.");
+		clearUpdate(alias);
 		parked.delete(alias);
 		cancelReconnect(alias);
 		attempts.delete(alias);
@@ -1136,7 +1202,11 @@ export function createHost({ localEngine, broadcast }: HostDeps): Host {
 		// bundle (a checkout that never built the server), the release download remains.
 		const bundle = findEngineBundle(engineBundleRoots(__dirname));
 		const sshFlags = await firstContactFlags(dest);
-		if (bundle) await sendEngineBundle(dest, bundle, sshFlags);
+		const managed = !opts?.tailscale && cubicle.boxOfAlias(dest);
+		if (bundle) {
+			if (managed) await cubicle.uploadEngine(managed, bundle);
+			else await sendEngineBundle(dest, bundle, sshFlags);
+		}
 		// --tailscale joins the box to the tailnet and opens its network port there.
 		const flags = `${opts?.tailscale ? "--service --tailscale" : "--service"}${opts?.browser ? " --browser" : ""}`;
 		// pipefail for the download: a curl that fails hands bash nothing, bash exits 0 on
@@ -1157,6 +1227,11 @@ export function createHost({ localEngine, broadcast }: HostDeps): Host {
 						WS_DEFAULT_PORT +
 						`}" bash -s -- ${flags}`);
 
+		if (managed) {
+			const chunk = await cubicle.runScript(managed, pipeline);
+			broadcast(HOST_CH.evtInstallLog, { dest, chunk } satisfies InstallLogEvent);
+			return;
+		}
 		// The output's tail, to read ssh's own reason from if the setup fails.
 		let output = "";
 		// Tailscale's page for approving the box, opened once in the user's browser: it
@@ -1215,14 +1290,9 @@ sudo -n install -D -m 644 "$tmp" /usr/local/share/ateam/cubicle-wallpaper.jpg
 		installWallpaper,
 		installEngine,
 		remote: async (alias, command) => {
-			let tail = "";
-			const result = await sshExec(alias, `timeout 1200 bash -lc ${quoteShell(command)}`, {
-				sshFlags: ["-o", "ConnectTimeout=20"],
-				onData: (chunk) => {
-					tail = (tail + chunk).slice(-1600);
-				},
-			});
-			if (result.code !== 0) throw new Error(tail.trim() || `Image setup exited ${result.code}.`);
+			const box = cubicle.boxOfAlias(alias);
+			if (!box) throw new Error("The runtime builder belongs to another Cubicle connection.");
+			await cubicle.runScript(box, command);
 		},
 	});
 
@@ -1291,7 +1361,6 @@ sudo -n install -D -m 644 "$tmp" /usr/local/share/ateam/cubicle-wallpaper.jpg
 		secrets().save({ boxTokens: all });
 	};
 	/** How this Mac names itself to a box it pairs with. */
-	const macLabel = () => hostname().replace(/\.local$/, "") || "Mac";
 
 	/** A held box's own wire, on an engine that has a lock (v29). */
 	function pairingWire(alias: string): RpcClient {
@@ -1310,25 +1379,35 @@ sudo -n install -D -m 644 "$tmp" /usr/local/share/ateam/cubicle-wallpaper.jpg
 		const invite = (await pairingWire(alias).call(CH.pairingInvite)) as PairingInviteDTO;
 		// The phone reaches the box where other boxes do: the address it's held by, else
 		// the one its hello reports (a box reached over SSH by name).
-		const link = pairLinkOf({ alias, wsAddr: links.get(alias)?.wsAddr ?? null }, invite.code);
+		const link = pairLinkOf(
+			{ alias, wsAddr: links.get(alias)?.wsAddr ?? null, name: friendlyBoxName(alias) },
+			invite.code,
+		);
 		return { ...invite, link };
 	}
 
-	// Pair your iPhone: every box this Mac holds, in one link. A locked box gets a fresh
-	// code (a Mac can always ask its own box for one); an open one goes in by its
-	// address, since it lets in any device that reaches it. Each box is asked on its
-	// own, so one that doesn't answer leaves the others in.
-	async function phonePairing(): Promise<PhonePairing> {
+	// Pair a phone: every held box (or only `aliases`, when chosen), in one link. A
+	// locked box gets a fresh code (a Mac can always ask its own box for one); an open
+	// one goes in by its address, since it lets in any device that reaches it. Each box
+	// is asked on its own, so one that doesn't answer leaves the others in.
+	async function phonePairing(aliases?: string[]): Promise<PhonePairing> {
+		const filter = aliases ? new Set(aliases) : null;
+		const targets = [...links.entries()].filter(([alias]) => !filter || filter.has(alias));
 		const asked = await Promise.all(
-			[...links.entries()].map(async ([alias, l]) => {
+			targets.map(async ([alias, l]) => {
 				try {
-					const locked =
-						boxSupports("pairing", l.version) &&
-						((await withTimeout(l.rpc.call(CH.pairingStatus), 10_000)) as PairingStatusDTO).locked;
-					const invite = locked
+					const status = boxSupports("pairing", l.version)
+						? ((await withTimeout(l.rpc.call(CH.pairingStatus), 10_000)) as PairingStatusDTO)
+						: null;
+					const invite = status?.locked
 						? ((await withTimeout(l.rpc.call(CH.pairingInvite), 10_000)) as PairingInviteDTO)
 						: null;
-					return { alias, wsAddr: l.wsAddr, invite };
+					return {
+						alias,
+						wsAddr: l.wsAddr,
+						invite,
+						devices: status?.devices.length,
+					};
 				} catch (err) {
 					return { alias, error: err instanceof Error ? err.message : String(err) };
 				}
@@ -1336,7 +1415,12 @@ sudo -n install -D -m 644 "$tmp" /usr/local/share/ateam/cubicle-wallpaper.jpg
 		);
 		const answered = asked.flatMap((a) => ("error" in a ? [] : [a]));
 		const { link, unreachable } = phonePairLinkOf(
-			answered.map((a) => ({ alias: a.alias, wsAddr: a.wsAddr, code: a.invite?.code ?? null })),
+			answered.map((a) => ({
+				alias: a.alias,
+				wsAddr: a.wsAddr,
+				code: a.invite?.code ?? null,
+				name: friendlyBoxName(a.alias),
+			})),
 		);
 		const codes = answered.flatMap((a) =>
 			a.invite && !unreachable.includes(a.alias) ? [a.invite.expiresAt] : [],
@@ -1347,7 +1431,9 @@ sudo -n install -D -m 644 "$tmp" /usr/local/share/ateam/cubicle-wallpaper.jpg
 			boxes: asked.map((a): PhonePairingBox => {
 				if ("error" in a) return { alias: a.alias, state: "failed", error: a.error };
 				if (unreachable.includes(a.alias)) return { alias: a.alias, state: "noPort" };
-				return { alias: a.alias, state: a.invite ? "locked" : "open" };
+				return a.invite
+					? { alias: a.alias, state: "locked", code: a.invite.code, devices: a.devices }
+					: { alias: a.alias, state: "open" };
 			}),
 		};
 	}
@@ -1376,7 +1462,7 @@ sudo -n install -D -m 644 "$tmp" /usr/local/share/ateam/cubicle-wallpaper.jpg
 		return { hetznerToken: !!s.hetznerToken, tailscaleAuthKey: !!s.tailscaleAuthKey };
 	}
 
-	function saveSecrets(patch: { hetznerToken?: string; tailscaleAuthKey?: string }): SecretsStatus {
+	function saveSecrets(patch: { hetznerToken?: string; tailscaleAuthKey?: string; fireworksApiKey?: string }): SecretsStatus {
 		secrets().save(patch);
 		return secretsStatus();
 	}
@@ -1453,10 +1539,11 @@ sudo -n install -D -m 644 "$tmp" /usr/local/share/ateam/cubicle-wallpaper.jpg
 					stage,
 				} satisfies CreateProgressEvent);
 			const scope = spec.resume ? undefined : (await cubicle.status()).permissions;
-			const image = scope?.includes("boxes:snapshot") ? await cubicleImages.prepare() : undefined;
+			const image = scope?.includes("boxes:write") ? await cubicleImages.prepare() : undefined;
 			const alias = await cubicle.provision(spec, progress, { snapshotId: image });
 			progress(image ? "Connecting to your Box" : "Installing Ateam and connecting your box");
 			try {
+				if (!image || spec.resume) await cubicleRemote(alias, prepareDesktopViewer);
 				return image ? await connect(alias) : await install(alias);
 			} catch (error) {
 				throw new Error(
@@ -1608,6 +1695,7 @@ sudo -n install -D -m 644 "$tmp" /usr/local/share/ateam/cubicle-wallpaper.jpg
 	// engine updates itself to the latest release and comes back on its own: the
 	// connection drops and the usual reconnect picks the new version up.
 	async function updateBox(alias: string): Promise<BoxUpdateResult> {
+		if (updates.has(alias)) throw new Error("An update is already running for this box.");
 		if (resolveTransport(db, alias) !== "ws") {
 			if (!canUpdateBoxes()) {
 				throw new Error("Only a released build of Ateam updates boxes over SSH.");
@@ -1617,17 +1705,38 @@ sudo -n install -D -m 644 "$tmp" /usr/local/share/ateam/cubicle-wallpaper.jpg
 			// first: the installer runs, restarting the engine under it anyway, and
 			// install() connects it again on the new release. A failed install holds it
 			// again as it was.
+			updates.set(alias, null);
 			release(alias);
 			try {
 				await install(alias);
 			} catch (err) {
 				void reconnect(alias);
 				throw err;
+			} finally {
+				clearUpdate(alias);
+				broadcastConnections();
 			}
 			return { via: "ssh" };
 		}
-		const started = (await heldBox(alias).handle(CH.systemUpdate, [])) as BoxUpdateStarted;
-		return { via: "self", ...started };
+		const box = heldBox(alias);
+		const timer = setTimeout(() => {
+			clearUpdate(alias);
+			broadcastConnections();
+		}, 5 * 60_000);
+		timer.unref();
+		updates.set(alias, timer);
+		broadcastConnections();
+		try {
+			const started = await withTimeout(
+				box.handle(CH.systemUpdate, []) as Promise<BoxUpdateStarted>,
+				CONNECT_TIMEOUT_MS,
+			);
+			return { via: "self", ...started };
+		} catch (err) {
+			if (updates.get(alias) === timer) clearUpdate(alias);
+			broadcastConnections();
+			throw err;
+		}
 	}
 
 	async function phoneAccess(alias: string): Promise<HostStatus> {
@@ -1692,6 +1801,15 @@ sudo -n install -D -m 644 "$tmp" /usr/local/share/ateam/cubicle-wallpaper.jpg
 	async function applyDotfiles(alias: string, planId: string): Promise<DotfilesStatus> {
 		return (await heldBox(alias).handle(CH.dotfilesApply, [planId])) as DotfilesStatus;
 	}
+	async function proxyStatus(alias: string): Promise<ProxyStatus> {
+		return (await heldBox(alias).handle(CH.proxyStatus, [])) as ProxyStatus;
+	}
+	async function updateProxy(alias: string, patch: ProxyPatch): Promise<ProxyStatus> {
+		return (await heldBox(alias).handle(CH.proxyUpdate, [patch])) as ProxyStatus;
+	}
+	async function checkProxy(alias: string): Promise<ProxyCheck> {
+		return (await heldBox(alias).handle(CH.proxyCheck, [])) as ProxyCheck;
+	}
 	async function githubAccess(alias: string): Promise<GithubAccessDTO> {
 		const access = (await heldBox(alias).handle(CH.githubAccessStatus, [])) as GithubAccessDTO;
 		return rememberGithub(alias, access);
@@ -1710,7 +1828,7 @@ sudo -n install -D -m 644 "$tmp" /usr/local/share/ateam/cubicle-wallpaper.jpg
 	}
 
 	async function createCubicleTask(input: CubicleTaskInput): Promise<CubicleTaskResult> {
-		const agentAuth = input.agentId === "opencode" ? await loadCubicleAgentAuth() : undefined;
+		const agentAuth = input.agentId === "opencode" ? await loadCubicleAgentAuth(secrets().load().fireworksApiKey) : undefined;
 		const result = await provisionCubicleTask(input, {
 			local,
 			aggregate: agg,
@@ -1725,7 +1843,9 @@ sudo -n install -D -m 644 "$tmp" /usr/local/share/ateam/cubicle-wallpaper.jpg
 			keepFailed: process.env.ATEAM_CUBICLE_KEEP_FAILED === "1",
 			connect,
 			configureAgent: async (alias) => {
-				if (agentAuth) await configureCubicleAgent(alias, agentAuth);
+				await cubicleRemote(alias, prepareDesktopViewer);
+				if (input.agentId === "opencode") await cubicleRemote(alias, prepareOpenCode);
+				if (agentAuth) await configureCubicleAgent(alias, agentAuth, input.kind === "environment");
 			},
 			install,
 			installAgent,
@@ -1806,6 +1926,17 @@ sudo -n install -D -m 644 "$tmp" /usr/local/share/ateam/cubicle-wallpaper.jpg
 		return { alias, listeners: parseCubicleListeners(output) };
 	}
 
+	async function openCubicleDesktop(owner: WebContents, taskId: string) {
+		const backend = agg.ownerOf.get(taskId);
+		const alias = [...backends].find(([, candidate]) => candidate === backend)?.[0];
+		if (!alias || !cubicle.boxOfAlias(alias) || endpointUrl(alias))
+			throw new Error("Connect to this task’s Cubicle Box first.");
+		const password = (await cubicleRemote(alias, openDesktopViewer)).trim();
+		if (!/^[A-Za-z0-9+/]{8}$/.test(password)) throw new Error("The desktop viewer could not start.");
+		return openCubiclePreviewBrowser(owner, alias, "127.0.0.1", 16081,
+			(base) => browserViewUrl(new URL(base).origin, password));
+	}
+
 	async function listCubiclePorts(taskId: string): Promise<number[]> {
 		const { listeners } = await cubicleListeners(taskId);
 		return [...listeners.keys()].sort((a, b) => a - b);
@@ -1876,13 +2007,8 @@ sudo -n install -D -m 644 "$tmp" /usr/local/share/ateam/cubicle-wallpaper.jpg
 		const stand = standIn(c.alias);
 		if (stand) backendList.push(stand); // the aggregate reads this same array
 	}
-	// Cubicle Boxes are only reachable through the private network. Bring it up once,
-	// quietly (never an administrator prompt at launch), before trying them.
-	const cubicleNetwork = known.some((c) => cubicle.boxOfAlias(c.alias))
-		? cubicle.tunnel.ensure().catch(() => {})
-		: Promise.resolve();
-	void Promise.all([sleepingAliases(known.map((c) => c.alias)), cubicleNetwork]).then(
-		([sleeping]) => {
+	void sleepingAliases(known.map((c) => c.alias)).then(
+		(sleeping) => {
 			for (const c of known) {
 				if (sleeping.has(c.alias)) {
 					asleep.add(c.alias);
@@ -1978,16 +2104,31 @@ ${boxDesktopInstaller}`;
 		return installing;
 	}
 
-	async function browserUrl(taskId: string): Promise<{ url: string }> {
+	async function browserUrl(taskId: string, terminalId?: string): Promise<{ url: string }> {
 		const backend = agg.ownerOf.get(taskId);
 		if (!backend || backend.kind === "local")
 			throw new Error(
 				"This task runs on this Mac, so its browser is your own Chrome: use the Chrome button.",
 			);
-		const view = (await agg.handleFor(taskId, CH.browserView, [taskId])) as BrowserViewDTO;
+		let view = (await agg.handleFor(taskId, CH.browserView, [taskId, true, terminalId])) as
+			| BrowserViewDTO
+			| { host: string };
 		let alias: string | null = null;
 		for (const [a, b] of backends) if (b === backend) alias = a;
 		if (!alias) throw new Error("This task's box is no longer connected.");
+		if ("host" in view) {
+			const target = view.host;
+			const found = [...links].find(([name, link]) => {
+				const at = linkUrlOf({ alias: name, wsAddr: link.wsAddr });
+				return "url" in at && at.url === target;
+			});
+			if (!found)
+				throw new Error(
+					`Connect this Mac to the shared browser host ${target} to open its screen.`,
+				);
+			alias = found[0];
+			view = (await found[1].rpc.call(CH.sharedBrowserView)) as BrowserViewDTO;
+		}
 		const ws = endpointUrl(alias);
 		const base = ws
 			? `http://${new URL(ws).hostname}:${view.port}`
@@ -1997,8 +2138,12 @@ ${boxDesktopInstaller}`;
 
 	return {
 		router,
-		list: async (): Promise<ConnectionDTO[]> =>
-			listConnections(db).map((c) => (asleep.has(c.alias) ? { ...c, asleep: true } : c)),
+		list: async (): Promise<HostConnection[]> =>
+			listConnections(db).map((c) => ({
+				...c,
+				...(asleep.has(c.alias) && { asleep: true }),
+				...(updates.has(c.alias) && { updating: true }),
+			})),
 		connect,
 		disconnect,
 		forget,
@@ -2012,12 +2157,18 @@ ${boxDesktopInstaller}`;
 		installBoxDesktop,
 		provision,
 		createCubicleTask,
+		openCubicleDesktop,
 		listCubiclePorts,
 		openCubiclePreview,
 		install,
 		createBox,
 		cubicle,
 		cubicleStatus,
+		cubicleProjectPrepare: async (id) => {
+			const project = await localProject(id);
+			await cubicle.ensurePermissions(CUBICLE_TASK_SCOPE);
+			await cubicle.prepareGolden(project.repoPath, cubicleImages.prepare);
+		},
 		cubicleProjectStatus,
 		cubicleProjectSave,
 		installAgent,
@@ -2028,6 +2179,9 @@ ${boxDesktopInstaller}`;
 		dotfilesStatus,
 		prepareDotfiles,
 		applyDotfiles,
+		proxyStatus,
+		updateProxy,
+		checkProxy,
 		githubAccess,
 		connectGithub,
 		checkGithub,
@@ -2075,10 +2229,13 @@ export function registerHostIpc(host: Host): void {
 		host.pairingRevoke(String(alias), String(id)),
 	);
 	ipcMain.handle(HOST_CH.pairingLock, (_e, alias: string) => host.pairingLock(String(alias)));
-	ipcMain.handle(HOST_CH.phonePairing, () => host.phonePairing());
+	ipcMain.handle(HOST_CH.phonePairing, (_e, aliases?: unknown) =>
+		host.phonePairing(Array.isArray(aliases) ? aliases.map(String) : undefined),
+	);
 	ipcMain.handle(HOST_CH.createCubicleTask, (_e, input: CubicleTaskInput) =>
 		host.createCubicleTask(input),
 	);
+	ipcMain.handle(HOST_CH.openCubicleDesktop, (event, taskId: string) => host.openCubicleDesktop(event.sender, taskId));
 	ipcMain.handle(HOST_CH.listCubiclePorts, (_e, taskId: string) => host.listCubiclePorts(taskId));
 	ipcMain.handle(HOST_CH.openCubiclePreview, (event, taskId: string, port: number) =>
 		host.openCubiclePreview(event.sender, taskId, port),
@@ -2102,6 +2259,7 @@ export function registerHostIpc(host: Host): void {
 	ipcMain.handle(HOST_CH.cubicleCancel, () => host.cubicle.cancel());
 	ipcMain.handle(HOST_CH.cubicleOpenBrowser, () => host.cubicle.openBrowser());
 	ipcMain.handle(HOST_CH.cubicleDisconnect, () => host.cubicle.disconnect());
+	ipcMain.handle(HOST_CH.cubicleProjectPrepare, (_e, id: string) => host.cubicleProjectPrepare(id));
 	ipcMain.handle(HOST_CH.cubicleProjectStatus, (_e, projectId: string) =>
 		host.cubicleProjectStatus(projectId),
 	);
@@ -2125,6 +2283,11 @@ export function registerHostIpc(host: Host): void {
 	ipcMain.handle(HOST_CH.applyDotfiles, (_e, alias: string, id: string) =>
 		host.applyDotfiles(alias, id),
 	);
+	ipcMain.handle(HOST_CH.proxyStatus, (_e, alias: string) => host.proxyStatus(alias));
+	ipcMain.handle(HOST_CH.updateProxy, (_e, alias: string, patch: ProxyPatch) =>
+		host.updateProxy(alias, patch),
+	);
+	ipcMain.handle(HOST_CH.checkProxy, (_e, alias: string) => host.checkProxy(alias));
 	ipcMain.handle(HOST_CH.githubAccess, (_e, alias: string) => host.githubAccess(alias));
 	ipcMain.handle(HOST_CH.connectGithub, (_e, alias: string, token: string) =>
 		host.connectGithub(alias, token),
@@ -2154,7 +2317,7 @@ export function registerHostIpc(host: Host): void {
 	ipcMain.handle(HOST_CH.secretsStatus, () => host.secretsStatus());
 	ipcMain.handle(
 		HOST_CH.saveSecrets,
-		(_e, patch: { hetznerToken?: string; tailscaleAuthKey?: string }) => host.saveSecrets(patch),
+		(_e, patch: { hetznerToken?: string; tailscaleAuthKey?: string; fireworksApiKey?: string }) => host.saveSecrets(patch),
 	);
 	ipcMain.handle(HOST_CH.providerOptions, (_e, token?: string) => host.providerOptions(token));
 	ipcMain.handle(HOST_CH.wakeStatus, () => host.wakeStatus());

@@ -146,7 +146,11 @@ test("a Box made from the project image receives only what changed and keeps its
 	const same = await snapshotRepository(root, undefined, { have: first.head.slice(0, 12) });
 	try {
 		expect(same.bundle).toBeUndefined();
+		await exec("git", ["-C", repo, "checkout", "--detach"]);
 		await send(same);
+		expect((await exec("git", ["-C", repo, "branch", "--show-current"])).stdout.trim()).toBe(
+			"main",
+		);
 	} finally {
 		await same.cleanup();
 	}

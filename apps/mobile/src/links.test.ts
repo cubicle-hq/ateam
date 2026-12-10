@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { NEEDS_PAIRING, PROTOCOL_VERSION, WOKEN_CONNECT_MS } from "@ateam/protocol";
 import { awayOf, type BoxLink, boxKey, NO_PROVIDER_HINT } from "./boxes";
 import type { Connection } from "./connection";
-import { type Clock, createLinks, type LinkDeps, REWAKE_MS } from "./links";
+import { type Clock, createLinks, type LinkDeps, REWAKE_MS, SETTLE_MS } from "./links";
 import type { SavedConnection } from "./storage";
 
 // Lets every promise chain started so far run to its next real wait.
@@ -68,6 +68,13 @@ const sleepy: SavedConnection = {
 	host: "100.2.2.2",
 	port: "8787",
 	provider: { id: "sprites", box: { machine: "m" } },
+};
+// A boxd machine reached over SSH: boxd's gateway wakes it on connect (providers.ts).
+const sshBoxd: SavedConnection = {
+	host: "m.boxd.sh",
+	port: "12836",
+	ssh: { user: "boxd", identity: "id", auth: "password", hostKey: "ssh-ed25519 AAAA" },
+	provider: { id: "boxd", box: { machine: "m" } },
 };
 const key = boxKey;
 
@@ -523,4 +530,207 @@ test("a woken box that refuses for pairing says so at once instead of trying for
 		error: NEEDS_PAIRING,
 		asleep: false,
 	});
+});
+
+test("a box that connecting wakes is never dialled in the background, and a tap dials it with no key", async () => {
+	const h = harness({ wakerFor: async () => null });
+	h.setBoxes([sshBoxd]);
+	h.links.holdAll();
+	await settle();
+	// The dial would wake it: the card rests asleep instead.
+	expect(h.calls).toHaveLength(0);
+	expect(h.state()[key(sshBoxd)]).toMatchObject({ state: "down", asleep: true });
+	// Coming back to the foreground, and time passing, don't dial it either.
+	h.links.foreground();
+	await settle();
+	await h.fc.advance(120_000);
+	expect(h.calls).toHaveLength(0);
+	// A tap dials it with no boxd key, since connecting is its wake.
+	const tapped = h.links.connect(sshBoxd, { wake: true });
+	await settle();
+	expect(h.calls).toHaveLength(1);
+	h.calls[0]?.reject(new Error("refused"));
+	expect(await tapped).toBe(false);
+	// Woken by that dial, so its failure is a failure: not asleep, and no key asked for.
+	expect(h.state()[key(sshBoxd)]).toMatchObject({
+		state: "down",
+		asleep: false,
+		error: "refused",
+		wakeError: null,
+	});
+});
+
+test("a box that connecting wakes is dialled once something on it is opened", async () => {
+	const h = harness({ wakerFor: async () => null });
+	h.setBoxes([sshBoxd]);
+	h.links.ensure(key(sshBoxd));
+	await settle();
+	expect(h.calls).toHaveLength(1);
+});
+
+test("a box that should be up is tried at least every 15 s while it may be settling", async () => {
+	const h = harness();
+	h.setBoxes([plain]);
+	h.links.holdAll();
+	await settle();
+	const timedOut = new Error("connection timed out after 15000ms");
+	// 5 s after the first failure, then 15 s after each one: never the 30 s, 1 min
+	// and 2 min of the steady pace, which kept it offline after it could be reached.
+	for (const [wait, dials] of [
+		[5_000, 2],
+		[15_000, 3],
+		[15_000, 4],
+		[15_000, 5],
+		[15_000, 6],
+	] as const) {
+		h.calls.at(-1)?.reject(timedOut);
+		await settle();
+		await h.fc.advance(wait - 1);
+		expect(h.calls).toHaveLength(dials - 1);
+		await h.fc.advance(1);
+		expect(h.calls).toHaveLength(dials);
+	}
+	expect(awayOf(h.state()[key(plain)])).toBe("offline");
+});
+
+test("a box that sleeps keeps the steady pace: no retry wakes it", async () => {
+	const h = harness();
+	h.setBoxes([sleepy]);
+	h.links.holdAll();
+	await settle();
+	const timedOut = new Error("connection timed out after 15000ms");
+	for (const [wait, dials] of [
+		[5_000, 2],
+		[15_000, 3],
+		[30_000, 4],
+		[60_000, 5],
+	] as const) {
+		h.calls.at(-1)?.reject(timedOut);
+		await settle();
+		await h.fc.advance(wait - 1);
+		expect(h.calls).toHaveLength(dials - 1);
+		await h.fc.advance(1);
+		expect(h.calls).toHaveLength(dials);
+	}
+	expect(awayOf(h.state()[key(sleepy)])).toBe("asleep");
+	expect(h.wakes).toEqual([]);
+});
+
+test("a box that stays away is tried less and less, down to every 10 min", async () => {
+	const h = harness();
+	h.setBoxes([sleepy]);
+	h.links.holdAll();
+	await settle();
+	const timedOut = new Error("connection timed out after 15000ms");
+	let dials = 1;
+	for (const wait of [5_000, 15_000, 30_000, 60_000, 120_000, 300_000, 600_000, 600_000]) {
+		h.calls.at(-1)?.reject(timedOut);
+		await settle();
+		await h.fc.advance(wait - 1);
+		expect(h.calls).toHaveLength(dials);
+		await h.fc.advance(1);
+		expect(h.calls).toHaveLength(++dials);
+	}
+});
+
+test("a box that should be up but stays away past 5 min drops to the steady pace", async () => {
+	const h = harness();
+	h.setBoxes([plain]);
+	h.links.holdAll();
+	await settle();
+	const timedOut = new Error("connection timed out after 15000ms");
+	// Every dial fails at once: 5 s, then every 15 s, until 5 min have gone by.
+	for (let left = SETTLE_MS + 15_000; left > 0; left -= 1_000) {
+		h.calls.at(-1)?.reject(timedOut);
+		await settle();
+		await h.fc.advance(1_000);
+	}
+	h.calls.at(-1)?.reject(timedOut);
+	await settle();
+	const before = h.calls.length;
+	await h.fc.advance(9 * 60_000);
+	expect(h.calls).toHaveLength(before);
+	await h.fc.advance(60_000);
+	expect(h.calls).toHaveLength(before + 1);
+});
+
+test("coming to the foreground doesn't dial a sleeping box again, or reset its pace", async () => {
+	const h = harness();
+	h.setBoxes([sleepy]);
+	h.links.holdAll();
+	await settle();
+	const timedOut = new Error("connection timed out after 15000ms");
+	h.calls.at(-1)?.reject(timedOut);
+	await settle();
+	await h.fc.advance(5_000);
+	h.calls.at(-1)?.reject(timedOut);
+	await settle();
+	expect(h.calls).toHaveLength(2);
+	// Its next try is 15 s out. The app comes to the front three times meanwhile.
+	for (let i = 0; i < 3; i++) {
+		h.links.foreground();
+		await settle();
+		await h.fc.advance(1_000);
+	}
+	expect(h.calls).toHaveLength(2);
+	await h.fc.advance(12_000);
+	expect(h.calls).toHaveLength(3);
+	// Someone asking for it still reaches it at once.
+	h.calls.at(-1)?.reject(timedOut);
+	await settle();
+	h.links.ensure(key(sleepy));
+	await settle();
+	expect(h.calls).toHaveLength(4);
+});
+
+test("coming to the foreground still redials at once a box that dropped a moment ago", async () => {
+	const h = harness();
+	h.setBoxes([plain]);
+	h.links.holdAll();
+	await settle();
+	h.calls.at(-1)?.reject(new Error("connection timed out after 15000ms"));
+	await settle();
+	expect(h.calls).toHaveLength(1);
+	h.links.foreground();
+	await settle();
+	expect(h.calls).toHaveLength(2);
+});
+
+test("verify drops a socket that no longer answers, and leaves the reaching to the caller", async () => {
+	const h = harness();
+	h.setBoxes([plain]);
+	expect(await h.links.verify(key(plain))).toBe(false); // never connected
+	const tried = h.links.connect(plain);
+	const c = fakeConn();
+	h.calls[0]?.resolve(c);
+	await tried;
+	expect(await h.links.verify(key(plain))).toBe(true);
+	expect(h.links.liveKeys()).toEqual([key(plain)]);
+	c.ping = async () => false; // half-open: the socket is there, nothing comes back
+	expect(await h.links.verify(key(plain))).toBe(false);
+	expect(c.closed).toBe(true);
+	expect(h.links.liveKeys()).toEqual([]);
+	expect(awayOf(h.state()[key(plain)])).toBe("offline");
+	await settle();
+	expect(h.calls).toHaveLength(1);
+});
+
+test("the connection log follows a box through a drop, a failed dial and the next try", async () => {
+	const events: string[] = [];
+	const h = harness({ log: (k, e) => void events.push(`${k === key(plain) ? "plain" : k}: ${e}`) });
+	const tried = h.links.connect(plain);
+	h.calls[0]?.resolve(fakeConn());
+	expect(await tried).toBe(true);
+	h.calls[0]?.onClose();
+	await settle();
+	h.calls[1]?.reject(new Error("connection timed out after 15000ms"));
+	await settle();
+	expect(events).toEqual([
+		"plain: dialling",
+		"plain: connected in 0 ms",
+		"plain: link dropped",
+		"plain: dialling",
+		"plain: dial failed after 0 ms: connection timed out after 15000ms",
+		"plain: next try in 5 s",
+	]);
 });

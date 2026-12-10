@@ -19,6 +19,35 @@ export interface SessionTab {
 }
 
 /**
+ * Is this tab running an agent? Every place that needs the answer asks here, so
+ * they cannot disagree. (Which agent's conversation a row holds is another
+ * question, answered by its `agentId`: a quit pane's row still holds the one a
+ * message resumes.) A tab is a plain shell (`agentId` "shell"), an agent, or
+ * a pane whose agent quit: a pane runs `<agent>; notify AgentExit; exec $SHELL`,
+ * so its PTY outlives the agent and its session is marked `stopped` on a live
+ * PTY (server pty/agent-quit.ts). Such a pane is a shell now, and nothing else
+ * writes `stopped` while the PTY lives.
+ *
+ * Reads the row (or its DTO) alone, so it does not say the terminal is open: a
+ * session whose PTY is gone is `stopped` too. A caller holding the daemon asks
+ * the server's liveAgent, which adds that.
+ *
+ * `listening`: the tab's agent is asking for its messages, so a `stopped` pane
+ * that is listening runs one again: OpenCode reports no Start to say so, and
+ * Claude's listener can ask before its Start is recorded. That is sound only
+ * while a quit agent's listener dies with it, or a message goes to an orphan and
+ * is marked delivered. Checked on Claude Code 2.1.330 (its hook process was gone
+ * within 7 s of /exit, and the hook server drops a waiter whose connection
+ * closes); recheck after a major Claude Code update.
+ */
+export function runsAgent(
+	session: Pick<SessionDTO, "agentId" | "status">,
+	listening = false,
+): boolean {
+	return session.agentId !== "shell" && (session.status !== "stopped" || listening);
+}
+
+/**
  * Label each session by its agent, numbering only from the second one of a kind
  * ("Claude", "Claude 2") so the common single-session case reads as a plain name.
  * `sessions` must be oldest-first, which keeps a tab's number stable for as long
@@ -29,7 +58,7 @@ export interface SessionTab {
  */
 export function sessionTabs(
 	sessions: SessionDTO[],
-	agents: AgentDTO[],
+	agents: readonly Pick<AgentDTO, "id" | "label">[],
 	restorable: SessionDTO[] = [],
 ): SessionTab[] {
 	const seen = new Map<string, number>();
@@ -113,19 +142,16 @@ export function conversationToResume(
  * tile of its leftover shell.
  */
 export function tileSessions(sessions: SessionDTO[]): SessionDTO[] {
-	const shown = sessions.filter((s) => s.status !== "stopped");
-	return shown.some((s) => s.agentId !== "shell") ? shown : [];
+	const shown = sessions.filter((s) => s.agentId === "shell" || runsAgent(s));
+	return shown.some((s) => runsAgent(s)) ? shown : [];
 }
 
 /**
- * What a task shows for what runs in it — the sidebar row, the rail tile and
- * the board card all draw from this. One glyph per live session, oldest first
- * (TaskDTO.agentIds), so two agents and a shell read as three glyphs, not as
- * whichever agent launched last. When nothing is live, the last agent launched
- * here: an idle Claude task still reads as a Claude task. Empty for a task no
- * agent has touched, which falls back to the icon inferred from its name.
+ * The sidebar, rail and board show one glyph per live or restorable tab.
+ * With no tabs, the task keeps its last agent or falls back to its name icon.
  */
-export function taskGlyphs(task: Pick<TaskDTO, "agentId" | "agentIds">): string[] {
-	if (task.agentIds?.length) return task.agentIds;
+export function taskGlyphs(task: Pick<TaskDTO, "agentId" | "agentIds" | "tabAgentIds">): string[] {
+	const tabs = task.tabAgentIds ?? task.agentIds;
+	if (tabs?.length) return tabs;
 	return task.agentId ? [task.agentId] : [];
 }

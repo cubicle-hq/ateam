@@ -11,6 +11,7 @@ import { type GithubSeen, NO_GITHUB_SEEN, parseGithubSeen } from "./github-seen"
 const KEY = "ateam.connection";
 const BOXES_KEY = "ateam.boxes";
 const PROJECT_KEY = "ateam.selectedProject";
+const ALL_PROJECTS_KEY = "ateam.allProjects";
 const SIDEBAR_COLLAPSED_KEY = "ateam.sidebarCollapsed";
 const COMPOSER_TARGET_KEY = "ateam.composerTarget";
 const PREVIEW_PORT_KEY = "ateam.previewPort";
@@ -34,9 +35,36 @@ export async function saveCallNotice(): Promise<void> {
 	}
 }
 
+// The connection log (src/conn-log.ts) as it stood, so a restart doesn't lose it.
+const CONN_LOG_KEY = "ateam.connLog";
+
+export async function loadConnLog(): Promise<string | null> {
+	try {
+		return await AsyncStorage.getItem(CONN_LOG_KEY);
+	} catch {
+		return null;
+	}
+}
+
+export async function saveConnLog(raw: string): Promise<void> {
+	try {
+		await AsyncStorage.setItem(CONN_LOG_KEY, raw);
+	} catch {
+		// The log is a diagnostic: failing to keep it costs nothing else.
+	}
+}
+
 export interface SavedConnection {
 	host: string;
 	port: string;
+	/** Optional friendly name carried from Mac pairing (e.g. "ateam-probe") so a box
+	 *  reached by raw Tailscale IP still has a readable name. */
+	label?: string;
+	/** Absent for existing WebSocket/tailnet boxes. Private credentials live only
+	 * in the native device Keychain; hostKey is the explicitly trusted public key. */
+	ssh?: { user: string; identity: string; auth: "key" | "password"; hostKey?: string };
+	/** Recovery handle retained as soon as a server starts billing. */
+	createdServer?: { provider: "hetzner"; id: string };
 	/** The provider the phone wakes this box through before connecting, with this
 	 *  box's own inputs (its machine name). The account inputs live in the Keychain. */
 	provider?: { id: string; box: Record<string, string> };
@@ -60,11 +88,18 @@ export async function loadBoxes(): Promise<SavedBox[]> {
 	}
 }
 
-export async function saveBoxes(boxes: SavedBox[]): Promise<void> {
+/** Whether the list reached storage (a required save throws instead of saying no). */
+export async function saveBoxes(boxes: SavedBox[], required = false): Promise<boolean> {
 	try {
 		await AsyncStorage.setItem(BOXES_KEY, JSON.stringify(boxes));
+		return true;
 	} catch {
-		/* best-effort: a failed persist just shows the list as it was next launch */
+		if (required)
+			throw new Error(
+				"Could not save the box on this phone. Free storage before continuing setup.",
+			);
+		/* Other callers retain the current in-memory list. */
+		return false;
 	}
 }
 
@@ -145,6 +180,29 @@ export async function saveRunOn(box: string): Promise<void> {
 	}
 }
 
+const TASK_AGENT_KEY = "ateam.agent";
+const TASK_AUTO_KEY = "ateam.auto";
+
+export async function loadTaskPreferences() {
+	try {
+		const [agentId, auto] = await Promise.all([
+			AsyncStorage.getItem(TASK_AGENT_KEY),
+			AsyncStorage.getItem(TASK_AUTO_KEY),
+		]);
+		return { agentId, auto: auto === "1" };
+	} catch {
+		return { agentId: null, auto: false };
+	}
+}
+
+export function saveTaskAgent(id: string) {
+	return AsyncStorage.setItem(TASK_AGENT_KEY, id).catch(() => {});
+}
+
+export function saveTaskAuto(on: boolean) {
+	return AsyncStorage.setItem(TASK_AUTO_KEY, on ? "1" : "0").catch(() => {});
+}
+
 /** Remember the last-picked project so reopening the app lands on it, not project #1. */
 export async function loadSelectedProject(): Promise<string | null> {
 	try {
@@ -159,6 +217,22 @@ export async function saveSelectedProject(id: string): Promise<void> {
 		await AsyncStorage.setItem(PROJECT_KEY, id);
 	} catch {
 		/* best-effort — a failed persist just falls back to the first project */
+	}
+}
+
+export async function loadAllProjects(): Promise<boolean> {
+	try {
+		return (await AsyncStorage.getItem(ALL_PROJECTS_KEY)) === "1";
+	} catch {
+		return false;
+	}
+}
+
+export async function saveAllProjects(on: boolean): Promise<void> {
+	try {
+		await AsyncStorage.setItem(ALL_PROJECTS_KEY, on ? "1" : "0");
+	} catch {
+		/* best-effort */
 	}
 }
 

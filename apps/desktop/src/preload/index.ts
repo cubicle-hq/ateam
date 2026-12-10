@@ -1,9 +1,11 @@
+import "./task-pins";
 import {
 	type AteamApi,
 	type AteamLead,
 	CH,
 	type KanbanColumn,
 	LEAD_CH,
+	LEAD_ROLE,
 	type LeadEvent,
 	type LeadHome,
 	type LoopDTO,
@@ -22,7 +24,15 @@ import {
 	type InstallLogEvent,
 } from "../shared/host";
 import { type AteamTheme, THEME_CH, themeOrDefault } from "../shared/theme";
-import { type AteamWindow, WINDOW_CH } from "../shared/window";
+
+// A notification can open a new window before React subscribes. Keep the
+// latest destination until the dashboard is ready to take it.
+let pendingOpenTask: TaskDTO | undefined;
+const openTaskListeners = new Set<(task: TaskDTO) => void>();
+ipcRenderer.on(CH.evtOpenTask, (_event, task: TaskDTO) => {
+	if (!openTaskListeners.size) pendingOpenTask = task;
+	for (const listen of openTaskListeners) listen(task);
+});
 
 const api: AteamApi = {
 	projects: {
@@ -64,6 +74,7 @@ const api: AteamApi = {
 	},
 	agents: {
 		list: () => ipcRenderer.invoke(CH.agentsList),
+		effort: (input) => ipcRenderer.invoke(CH.agentsEffort, input),
 		install: (input) => ipcRenderer.invoke(CH.agentsInstall, input),
 	},
 	settings: {
@@ -86,7 +97,9 @@ const api: AteamApi = {
 		install: (taskId) => ipcRenderer.invoke(CH.editorInstall, taskId),
 	},
 	browser: {
-		view: (taskId) => ipcRenderer.invoke(CH.browserViewUrl, taskId),
+		selectSession: (taskId, terminalId, target) =>
+			ipcRenderer.invoke(CH.browserSessionSelect, taskId, terminalId, target),
+		view: (taskId, terminalId) => ipcRenderer.invoke(CH.browserViewUrl, taskId, terminalId),
 		install: (taskId) => ipcRenderer.invoke(CH.browserInstall, taskId),
 	},
 	search: {
@@ -107,7 +120,8 @@ const api: AteamApi = {
 		templates: () => ipcRenderer.invoke(CH.loopsTemplates),
 		create: (input) => ipcRenderer.invoke(CH.loopsCreate, input),
 		update: (input) => ipcRenderer.invoke(CH.loopsUpdate, input),
-		remove: (id) => ipcRenderer.invoke(CH.loopsDelete, id),
+		remove: (id, opts) => ipcRenderer.invoke(CH.loopsDelete, id, opts),
+		state: (id) => ipcRenderer.invoke(CH.loopsState, id),
 		onUpdated: (cb: (loops: LoopDTO[]) => void) => {
 			const handler = (_: unknown, loops: LoopDTO[]) => cb(loops);
 			ipcRenderer.on(CH.evtLoopsUpdated, handler);
@@ -142,6 +156,7 @@ const api: AteamApi = {
 		attachImages: (terminalId, paths) => ipcRenderer.invoke(CH.utilAttachImages, terminalId, paths),
 		attachClipboardImage: (terminalId) =>
 			ipcRenderer.invoke(CH.utilAttachClipboardImage, terminalId),
+		deliverFiles: (terminalId, paths) => ipcRenderer.invoke(CH.utilDeliverFiles, terminalId, paths),
 		writeImageBytes: (base64, ext) => ipcRenderer.invoke(CH.utilWriteImageBytes, base64, ext),
 		openInEditor: (worktreePath, alias) =>
 			ipcRenderer.invoke(CH.utilOpenInEditor, worktreePath, alias),
@@ -159,9 +174,15 @@ const api: AteamApi = {
 			return () => ipcRenderer.off(CH.evtOpenSettings, handler);
 		},
 		onOpenTask: (cb: (task: TaskDTO) => void) => {
-			const handler = (_: unknown, task: TaskDTO) => cb(task);
-			ipcRenderer.on(CH.evtOpenTask, handler);
-			return () => ipcRenderer.off(CH.evtOpenTask, handler);
+			openTaskListeners.add(cb);
+			if (pendingOpenTask) {
+				const task = pendingOpenTask;
+				pendingOpenTask = undefined;
+				cb(task);
+			}
+			return () => {
+				openTaskListeners.delete(cb);
+			};
 		},
 		onTaskRemoved: (cb: (taskId: string) => void) => {
 			const handler = (_: unknown, taskId: string) => cb(taskId);
@@ -200,14 +221,30 @@ const host: AteamHost = {
 	pairingInvite: (alias) => ipcRenderer.invoke(HOST_CH.pairingInvite, alias),
 	pairingRevoke: (alias, id) => ipcRenderer.invoke(HOST_CH.pairingRevoke, alias, id),
 	pairingLock: (alias) => ipcRenderer.invoke(HOST_CH.pairingLock, alias),
-	phonePairing: () => ipcRenderer.invoke(HOST_CH.phonePairing),
+	phonePairing: (aliases) => ipcRenderer.invoke(HOST_CH.phonePairing, aliases),
+	sharedBrowserSet: (worker, owner, access) =>
+		ipcRenderer.invoke(HOST_CH.sharedBrowserSet, worker, owner, access),
+	sharedBrowserRevoke: (owner, device) =>
+		ipcRenderer.invoke(HOST_CH.sharedBrowserRevoke, owner, device),
 	crossBoxStatus: () => ipcRenderer.invoke(HOST_CH.crossBoxStatus),
 	crossBoxSet: (on) => ipcRenderer.invoke(HOST_CH.crossBoxSet, on),
 	createCubicleTask: (input) => ipcRenderer.invoke(HOST_CH.createCubicleTask, input),
+	openCubicleDesktop: (taskId) => ipcRenderer.invoke(HOST_CH.openCubicleDesktop, taskId),
 	listCubiclePorts: (taskId) => ipcRenderer.invoke(HOST_CH.listCubiclePorts, taskId),
 	openCubiclePreview: (taskId, port) =>
 		ipcRenderer.invoke(HOST_CH.openCubiclePreview, taskId, port),
 	closeCubiclePreview: (url) => ipcRenderer.invoke(HOST_CH.closeCubiclePreview, url),
+	macBrowserSelect: (box, on) => ipcRenderer.invoke(HOST_CH.macBrowserSelect, box, on),
+	macBrowserSessions: () => ipcRenderer.invoke(HOST_CH.macBrowserSessions),
+	macBrowserDecide: (id, allow) => ipcRenderer.invoke(HOST_CH.macBrowserDecide, id, allow),
+	onMacBrowserSessions: (cb) => {
+		const changed = () => cb();
+		ipcRenderer.on(HOST_CH.evtMacBrowserSessions, changed);
+		return () => ipcRenderer.off(HOST_CH.evtMacBrowserSessions, changed);
+	},
+	macLinkStatus: () => ipcRenderer.invoke(HOST_CH.macLinkStatus),
+	macLinkSet: (on) => ipcRenderer.invoke(HOST_CH.macLinkSet, on),
+	linkedSet: (member, linked) => ipcRenderer.invoke(HOST_CH.linkedSet, member, linked),
 	provision: (alias, input) => ipcRenderer.invoke(HOST_CH.provision, alias, input),
 	install: (dest, opts) => ipcRenderer.invoke(HOST_CH.install, dest, opts),
 	cubicleStatus: (retryImage) => ipcRenderer.invoke(HOST_CH.cubicleStatus, retryImage),
@@ -215,6 +252,7 @@ const host: AteamHost = {
 	cubicleCancel: () => ipcRenderer.invoke(HOST_CH.cubicleCancel),
 	cubicleOpenBrowser: () => ipcRenderer.invoke(HOST_CH.cubicleOpenBrowser),
 	cubicleDisconnect: () => ipcRenderer.invoke(HOST_CH.cubicleDisconnect),
+	cubicleProjectPrepare: (id) => ipcRenderer.invoke(HOST_CH.cubicleProjectPrepare, id),
 	cubicleProjectStatus: (projectId) => ipcRenderer.invoke(HOST_CH.cubicleProjectStatus, projectId),
 	cubicleProjectSave: (projectId) => ipcRenderer.invoke(HOST_CH.cubicleProjectSave, projectId),
 	createBox: (spec) => ipcRenderer.invoke(HOST_CH.createBox, spec),
@@ -226,6 +264,9 @@ const host: AteamHost = {
 	dotfilesStatus: (alias) => ipcRenderer.invoke(HOST_CH.dotfilesStatus, alias),
 	prepareDotfiles: (alias, config) => ipcRenderer.invoke(HOST_CH.prepareDotfiles, alias, config),
 	applyDotfiles: (alias, id) => ipcRenderer.invoke(HOST_CH.applyDotfiles, alias, id),
+	proxyStatus: (alias) => ipcRenderer.invoke(HOST_CH.proxyStatus, alias),
+	updateProxy: (alias, patch) => ipcRenderer.invoke(HOST_CH.updateProxy, alias, patch),
+	checkProxy: (alias) => ipcRenderer.invoke(HOST_CH.checkProxy, alias),
 	githubAccess: (alias) => ipcRenderer.invoke(HOST_CH.githubAccess, alias),
 	connectGithub: (alias, token) => ipcRenderer.invoke(HOST_CH.connectGithub, alias, token),
 	checkGithub: (alias, repos) => ipcRenderer.invoke(HOST_CH.checkGithub, alias, repos),
@@ -272,18 +313,22 @@ const lead: AteamLead = {
 	updateSettings: (machine, patch) => ipcRenderer.invoke(LEAD_CH.updateSettings, machine, patch),
 	snapshot: (opts) => ipcRenderer.invoke(LEAD_CH.snapshot, opts),
 	older: (beforeId, limit) => ipcRenderer.invoke(LEAD_CH.older, beforeId, limit),
-	send: (text, files) => ipcRenderer.invoke(LEAD_CH.send, text, files),
-	attach: (paths) => ipcRenderer.invoke(LEAD_CH.attach, paths),
-	attachBytes: (name, data) => ipcRenderer.invoke(LEAD_CH.attachBytes, name, data),
+	mainHistory: (id, request) => ipcRenderer.invoke(LEAD_ROLE.mainChat, id, request),
+	send: (text, files, expectedBox, id) =>
+		ipcRenderer.invoke(LEAD_CH.send, text, files, expectedBox, id),
+	attach: (paths, expected) => ipcRenderer.invoke(LEAD_CH.attach, paths, expected),
+	attachBytes: (name, data, expected) =>
+		ipcRenderer.invoke(LEAD_CH.attachBytes, name, data, expected),
 	thumb: (path) => ipcRenderer.invoke(LEAD_CH.thumb, path),
 	interrupt: () => ipcRenderer.invoke(LEAD_CH.interrupt),
-	reset: () => ipcRenderer.invoke(LEAD_CH.reset),
+	reset: (expected) => ipcRenderer.invoke(LEAD_CH.reset, expected),
 	reply: (taskId, text) => ipcRenderer.invoke(LEAD_CH.reply, taskId, text),
 	react: (id, emoji) => ipcRenderer.invoke(LEAD_CH.react, id, emoji),
 	answer: (input) => ipcRenderer.invoke(LEAD_CH.answer, input),
 	permission: (id, answer) => ipcRenderer.invoke(LEAD_CH.permission, id, answer),
 	setAuto: (on) => ipcRenderer.invoke(LEAD_CH.setAuto, on),
-	proposal: (id, outcome, taskId) => ipcRenderer.invoke(LEAD_CH.proposal, id, outcome, taskId),
+	proposal: (id, outcome, taskId, source) =>
+		ipcRenderer.invoke(LEAD_CH.proposal, id, outcome, taskId, source),
 	onEvent: (cb: (e: LeadEvent) => void) => {
 		const handler = (_: unknown, e: LeadEvent) => cb(e);
 		ipcRenderer.on(LEAD_CH.evtEvent, handler);
@@ -291,6 +336,8 @@ const lead: AteamLead = {
 	},
 	home: () => ipcRenderer.invoke(LEAD_CH.home),
 	setHome: (box) => ipcRenderer.invoke(LEAD_CH.setHome, box),
+	setFallback: (box) => ipcRenderer.invoke(LEAD_CH.setFallback, box),
+	control: (pairId, target) => ipcRenderer.invoke(LEAD_ROLE.control, pairId, target),
 	onHome: (cb: (home: LeadHome) => void) => {
 		const handler = (_: unknown, home: LeadHome) => cb(home);
 		ipcRenderer.on(LEAD_CH.evtHome, handler);
@@ -299,7 +346,7 @@ const lead: AteamLead = {
 	callStart: (sdp, input) => ipcRenderer.invoke(LEAD_CH.callStart, sdp, input),
 	callJudge: (pieces, context, opts) =>
 		ipcRenderer.invoke(LEAD_CH.callJudge, pieces, context, opts),
-	callActive: (on) => ipcRenderer.invoke(LEAD_CH.callActive, on),
+	callActive: (on, lease) => ipcRenderer.invoke(LEAD_CH.callActive, on, lease),
 	callNudge: (task, reply) => ipcRenderer.invoke(LEAD_CH.callNudge, task, reply),
 };
 contextBridge.exposeInMainWorld("ateamLead", lead);
@@ -317,13 +364,3 @@ const theme: AteamTheme = {
 	},
 };
 contextBridge.exposeInMainWorld("ateamTheme", theme);
-
-const nativeWindow: AteamWindow = {
-	isFullScreen: () => ipcRenderer.sendSync(WINDOW_CH.fullScreen),
-	onFullScreen: (cb) => {
-		const handler = (_: unknown, fullScreen: boolean) => cb(fullScreen);
-		ipcRenderer.on(WINDOW_CH.evtFullScreen, handler);
-		return () => ipcRenderer.off(WINDOW_CH.evtFullScreen, handler);
-	},
-};
-contextBridge.exposeInMainWorld("ateamWindow", nativeWindow);

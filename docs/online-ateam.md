@@ -235,6 +235,23 @@ ssh my-ateam-box "bash -lc 'ateam'"
    keeps its tasks on the board as they were last seen, dimmed and marked asleep or
    offline. Opening one wakes the box. The rest of the board never waits for it.
 
+**Reasoning effort.** On desktop and phone, **Effort** appears in the task and
+loop forms when the selected Claude Code or Codex model offers effort levels.
+**Default** uses the CLI's settings. If a chosen level is unavailable at launch,
+Ateam uses the highest supported level at or below it, or the CLI default if
+none qualifies. Loops save the requested level, check it on each run, and let
+you change it in **Edit loop**.
+
+**Moving a loop to another machine.** In **Edit loop**, pick another environment
+(this Mac or a box that has the repo) and save. The loop is created there and
+removed from where it was; if that machine can't be reached, nothing moves. Its
+notes (`.ateam/loop-state.md`) go with it, ending with a line that says when and
+from where it moved, and its first run there starts a new task. The task it
+leaves is archived with its worktree. A run still going on the old machine isn't
+stopped, and the dialog says so. Both machines need a **v43** engine to carry
+the notes and archive the old task; with an older box the loop still moves, and
+the dialog says what stays behind.
+
 > **Editing files by hand on the box.** A task's toolbar has an **Edit files**
 > button that opens VS Code *running on the box*, scoped to that task's worktree,
 > inside the Ateam window — so you can fix a `.env` or anything else the agent
@@ -264,8 +281,19 @@ ssh my-ateam-box "bash -lc 'ateam'"
 > shows the box's own skill folders (`~/.claude/skills`, `~/.agents/skills` and
 > the agents' others there), not your Mac's. **Add skill…** links a folder on
 > this Mac, so it is offered on local tasks only: for a box, put the skill in
-> the box's folders. A box on an Ateam older than the skills menu says so in the
+> the box's folders. For Antigravity, a project skill goes in
+> `.agents/skills/<name>/SKILL.md` inside the worktree. To share a skill
+> stored elsewhere, link its folder under `~/.agents/skills` on the box.
+> A box on an Ateam older than the skills menu says so in the
 > menu and takes the next release first.
+
+> **Files for an agent on a box.** A file dropped on a box task's terminal, pasted
+> from Finder, or picked with **+ → Files…** or **Attach images** is copied to the
+> box first, and the agent is given the copy's path in the box's temp folder
+> (`ateam-attachments`, named by its extension only). Each file can be at most
+> 10 MB, and a folder can't be sent; when one can't go, the agent is given nothing
+> from that drop and the terminal's toolbar says why. The same applies to files attached in
+> the New task dialog. On a task on this Mac the agent gets the file's own path.
 
 ### A browser for the box's agents
 
@@ -274,6 +302,11 @@ when the agent runs on the laptop too. A box gets a Chrome of its own instead.
 New x86 boxes created in the desktop app or Ateam Go include it by default;
 clear **Include browser** to leave it out. Arm boxes remain terminal-only.
 Connecting an existing box or upgrading its engine keeps its current setup.
+Upgrading does move an installed browser's TaskWindow to the version that Ateam
+release was tested with. Only the TaskWindow daemon restarts, and only when its
+version changed: agents' browser tools stop answering for a few seconds, while
+Chrome and its tabs stay open. To update a box's TaskWindow, update the box
+rather than running `taskwindow update` there.
 
 In the desktop app, click the globe button on a task on the box: on a box with
 no browser yet, Ateam asks, then installs it there. Or run the installer bundled
@@ -294,15 +327,92 @@ x86_64 box (Google Chrome has no Linux Arm build). It installs:
 - [TaskWindow](https://github.com/clawnify/TaskWindow) in that Chrome, its
   extension force-installed by policy and paired with its daemon automatically,
   registered as the `taskwindow` MCP server when Ateam launches Claude Code, Codex,
-  or OpenCode, including agents installed later. Resume or relaunch an existing
+  OpenCode, or Antigravity, including agents installed later. Resume or relaunch an existing
   session to pick up newly installed browser tools. These are the same tools as
   the TaskWindow extension on a laptop.
 - noVNC on port 6080, so you can watch the desktop and take over for a login, a
   2FA prompt or a CAPTCHA. In the desktop app, the globe button on a task on this
-  box opens it in a Browser panel, already signed in. In the iOS app, a task whose
-  agent has used the browser shows it as a miniature over its terminal: tap it to
-  bring it above the terminal, and minimize it to put it back. The clients provide
-  its VNC password and separate viewer credential automatically.
+  box opens it in a Browser panel, already signed in. The desktop window remembers
+  which tasks had the Browser panel open and restores it when you return to them.
+  In the iOS app, a task whose agent has used the browser shows it as a miniature
+  over its terminal. Tap it to bring it above the terminal, or minimize it to put
+  it back. The clients provide its VNC password and separate viewer credential
+  automatically.
+
+#### Use the Chrome profile on your Mac
+
+In the **Settings → Boxes** map, link **This Mac** and the paired box (drag a tile into
+**Workers**, or choose **Link it** under **Leads** for the machine the Lead runs on). Then drag the box's dot onto **This Mac →
+Chrome** under **Shared browsers**, or choose **Use This Mac's Chrome** in the box's
+**···** menu.
+This requires an updated box engine and the session-scoped endpoint in the
+Mac's TaskWindow daemon and Chrome extension. Open Chrome with TaskWindow
+connected to the profile you want to use.
+
+The first browser action from a task session appears in **Needs You** on the
+Mac and sends a macOS notification. Open the task to review the box and session, then
+choose **Allow for this task session** or **Decline**. Approval lets the
+session use accounts signed in to that profile, in its own tab group. Local
+TaskWindow users can keep **All tabs** enabled. The box receives single
+browser operations. Desktop control, shortcuts and batches are unavailable.
+
+After approval, the session toolbar shows **Mac Chrome** and its end time.
+Choose **Stop** there to end access. Access also ends when the terminal
+exits, the connection drops, the Mac locks or sleeps, Ateam restarts, or one
+hour passes. Changing the connected Chrome profile requires fresh approval. A
+cancelled request waiting for approval is discarded. A browser action already
+sent to Chrome can finish. Waking the
+Mac requires a fresh approval. Drag the box's wire off, or choose **Use its own
+Chrome** in its **···** menu, to turn off the route for that box. Lead fallback still takes messages while the Mac sleeps.
+
+#### Share Chrome hosted on a box
+
+To use one signed-in Chrome from several boxes, install the browser on the box
+that will host it. This can be a different machine from the Lead. Make the host
+and the box running tasks private, then link both on the **Settings → Boxes** map.
+Under **Shared browsers**, drag the dot of each box you trust with that Chrome
+profile’s signed-in accounts onto the host's **Chrome**. **Chrome and desktop** also
+grants whole-desktop control. One agent at a time can control the desktop. Drag the
+wire off, or choose **Use its own Chrome**, to stop sharing with that box. If the
+host is offline, Settings shows its pending revocation until this Mac reconnects
+to the original host and confirms it.
+
+On providers where Ateam manages idle sleep, Ateam keeps the browser host awake
+as long as any paired box has browser or computer access, even with your Mac
+closed. If you manage sleep separately, configure the browser host to stay on.
+This can incur provider charges around the clock. If you stop the host manually,
+start it before using the shared browser again. The other boxes need no provider
+credentials.
+
+New tasks use the selected host. An existing task keeps its original browser when
+you move the Lead chat. Each agent gets its own tabs under TaskWindow’s default
+tab policy. Site sign-ins and sign-outs affect the shared profile. A URL using
+`localhost` opens on the browser host. For example, to test a dev server on
+the box running the task, open a URL reachable from the host. Screenshots saved to disk also
+land on the host. Open the task’s Browser panel from a desktop or phone connected
+to that host to watch or take over.
+
+If the preferred browser is unavailable, the task reports the outage and can
+retry later. In the desktop app, open the affected session and choose **Retry
+Mac Chrome** or **Retry shared browser** to check the connection. Retry only
+checks readiness. If a click or submission lost its reply, inspect the page
+before repeating it.
+
+Choose **Use own browser** to use the task box's installed Chrome for this
+session. It has its own tabs and signed-in accounts. The retry button stays
+available and switches this session back only after the preferred browser
+answers. Other sessions keep their browser. The next Mac browser action
+requires approval if the previous grant has ended.
+
+To stop sharing, drag that box's wire off, or choose **Use its own Chrome** in its
+**···** menu. If the box is offline,
+open **Access** on the host and revoke its browser or computer grant. That takes
+effect on the next call, including from tasks that already have tabs. After the
+last grant is revoked, the host follows its configured idle sleep setting again.
+Taking a box out of Linked (dragging it to **Not linked**) also revokes the browser
+grants it shares or uses. An unreachable host may still accept requests until the Mac can
+deliver the revocation. Settings lists those hosts, and the Mac retries after a
+reconnect or app restart.
 
 Browser setup verifies Chrome's sandbox, extension pairing, authenticated MCP
 discovery, and the viewer before reporting success. If setup fails, the engine
@@ -315,6 +425,34 @@ survives reboots and keeps working with no laptop connected. Re-running the scri
 is safe: it never restarts a Chrome an agent may be using. A Chrome an older
 version started keeps its blank startup window, with the agents' window behind
 it, until it restarts; the script prints the command.
+
+### Going out through a proxy
+
+A box can send its traffic through a proxy of yours: a residential or
+country-specific address for its browser, or a company proxy for everything. In
+the desktop app, open the box's page (Settings → Boxes) and paste the proxy's
+address in **Proxy**, like `http://user:password@host:port` (`https://` and
+`socks5://` work too). Then choose what goes through it:
+
+- **Browser**: the box's Chrome, so what agents browse and what the Browser panel
+  shows. It applies within seconds and open tabs stay open: Ateam sets Chrome's
+  managed proxy policy, which Chrome reloads by itself. That needs passwordless
+  sudo, as the browser install does. WebRTC is kept from revealing the box's own
+  address.
+- **Server**: everything else the engine starts: agents' terminals, `git`, `gh`,
+  `npm`, `curl` and the agent CLIs, through `HTTP_PROXY`/`HTTPS_PROXY`. Agents
+  started from then on use it, and turning it off applies to running ones too. The
+  engine's own requests follow on Node 24.14 or newer. SSH connections (`git@…`)
+  always go direct.
+
+**Check** shows the address sites see through the proxy, and its country. A small
+forwarder on the box (`127.0.0.1:9380` for Chrome, `:9381` for the rest) adds the
+proxy's username and password, which Chrome can't carry itself. If the proxy stops
+answering, traffic set to use it fails rather than leaving from the box's own
+address. **Server** can only reach programs that use `HTTP_PROXY`/`HTTPS_PROXY`: a
+program that ignores them, like SSH, still goes out from the box's own address. Loopback and your tailnet never go through the proxy. The address and
+password stay on the box in `~/.ateam/proxy.json` (readable by you only); clients
+only ever see where the proxy is.
 
 ## 5. Same box, from the iOS app
 
@@ -375,13 +513,17 @@ providers under your accounts. Agreeing is remembered; declining opens the offli
 instead, which connects to nothing.
 
 **More than one box.** Add the others in **Boxes** (tap the status dot, then **+**).
-The phone holds every box you've added at once, as the desktop does: **Projects** lists
-the projects of all of them, and the same GitHub repo on two boxes is one project, its
+The phone holds every box you've added at once, as the desktop does: the project dropdown
+lists the projects of all of them, and the same GitHub repo on two boxes is one project, its
 tasks marked with the box they run on. In a project that's on more than one box,
 **Run on** under the composer's field picks where a new task starts. The phone never
 wakes a box on its own: a box that's asleep keeps its projects and tasks on the board,
 as the phone last saw them, dimmed and marked *asleep* (or *offline* when it doesn't
 answer), until you tap its card, open one of its tasks or start a task there.
+
+The phone remembers the agent, Auto mode, and **Run on** choices for your next task,
+even after you close the app. On a box that lacks your preferred agent, it uses an
+installed agent and keeps your preference for boxes that have it.
 
 **What still needs a computer.** Everything above — don't try to defer it. The phone
 has nothing to connect to until a daemon is listening, and it cannot install that
@@ -412,15 +554,15 @@ tapping the output never hides the keyboard (the chevron key at the end of the
 shortcut bar does), and a long press selects text for Copy without bringing the
 keyboard up.
 
-The phone opens on **Home**, the desktop sidebar as a list: your projects (a dropdown
-at the top of the desktop sidebar), then the selected project's tasks in status order,
-then its loops. The pill in the navbar
+The phone opens on **Home**, the desktop sidebar as a list: the project dropdown at the
+top, as in the desktop sidebar (**Add project…** is its last row), then the selected
+project's tasks in status order, then its loops. The pill in the navbar
 switches to **Board** (the kanban), **Mission Control** (two live terminals per
 page, paged with the control at the bottom right; tap a tile to highlight it and
 drive it from the shortcut bar, or expand it to type), and **Loops** (create, edit,
 run, pause and delete loops, the same ones the Mac shows; a loop that runs every day
 at a set time is scheduled from the Mac, and the phone shows that schedule without
-changing it). Opening a task keeps the
+changing it; moving a loop to another machine is done from the Mac too). Opening a task keeps the
 navbar; the back arrow is the first key in the shortcut bar.
 
 The speech bubble at the navbar's right corner opens the **Lead**, the chat that reads
@@ -433,11 +575,40 @@ the phone and the Mac show one conversation, live. The Mac's own conversation st
 and **Back to this Mac** shows it again. Emoji answers from the desktop need a **v28**
 box, and a voice call with that Lead from the desktop needs a **v32** box: during a call
 the Lead's messages and answers to tasks wait for your tap, and an older box would send
-them unasked, so the call button stays off until the box is updated. With
-more than one box it's the Lead of the box you pick in **Boxes** (swipe the box's
+them unasked, so the call button stays off until the box is updated.
+
+To keep your laptop as the main Lead and use a fallback while it sleeps, open the
+**Settings → Boxes** map on the Mac. With **This Mac** in **Leads**, drag a linked,
+connected box that supports shared Lead roles into **Leads**: it becomes the fallback
+and shares the main history. For two box-hosted Leads, link both boxes, drag the
+**LEAD** badge onto the main box, then drag the other box into **Leads**. Drag the
+fallback back down to **Workers** to remove it.
+
+With the main machine awake, Ateam Go opens its conversation. If the phone reaches
+it through the fallback, you can read the main history. Send messages, attach files,
+make calls, and approve requests from a direct connection to the active Lead. Both
+machines need an updated Ateam for chat through the fallback, and the phone needs
+a paired connection or SSH. For an existing pair, choose **Share main history** on the fallback’s card in **Settings → Boxes** to enable this access.
+
+Choose **Take control** in the chat to switch to the fallback's own conversation.
+After an automatic takeover, **Keep control here** keeps the fallback selected.
+Choose **View main conversation** to read a reachable main without changing control,
+then **Back to fallback chat** to continue there. A manually selected fallback keeps control across reconnects until you return control to the main. Without
+a manual switch, the fallback takes over when the main stops answering and the
+main resumes when it returns.
+
+If the main loses contact with the fallback, you can still read its history.
+Choose **Take control** to send there during the outage. Both machines may then
+receive messages. When they reconnect, they follow the fallback's selection.
+Each keeps the messages sent to its own conversation. Linked boxes can still find the
+active machine through `list_peers`. **Remove fallback** on the
+box's card turns off automatic switching.
+
+Without a shared fallback, the phone uses the Lead of the box you pick in **Boxes** (swipe the box's
 card, then **Lead**), or the box you used last until you pick one. That box is the
 phone's home, as your Mac is on the desktop: new tasks start there unless you pick
-another box in **Run on**, and its tasks carry no box label. A dot
+another box in **Run on**, and its tasks carry no box label in the lists (an open
+task's bar names the box it runs on, this one included). A dot
 on the bubble says it has something for you: white for a reply since you last looked,
 amber while it waits for your answer before it can go on. When it proposes a task or a
 loop, the card's **Start it** or **Set it up** opens the New task sheet or the New loop
@@ -506,27 +677,47 @@ the Mac in its encrypted store, the phone in its Keychain.
 
 ### Let boxes reach each other (v30)
 
-With two boxes or more, **Settings → Boxes → Boxes reach each other → Turn on** links
-every box this Mac holds to every other one:
+**Settings → Boxes** opens on a map of your machines: a **Workspace** frame holds
+**Boxes** and, beside it, **Shared browsers**. **Boxes** shows each machine as a tile, coloured by state (green connected, amber connecting, red not
+connected, blue asleep), in three groups:
+
+- **Leads:** the machine your Lead chat runs on (**LEAD**) and its fallback
+  (**FALLBACK**). Drag the **LEAD** badge onto another machine to move the Lead.
+- **Workers:** every other linked machine. Leads see and message them, and they reach
+  each other.
+- **Not linked:** machines left out. Drag a tile into **Workers** to link it, and back
+  out to unlink it. Each tile's **···** menu does the same without dragging.
+
+Every box in **Leads** or **Workers** is linked to every other one:
 
 - **Agents on one box reach the tasks on the others.** `list_peers` lists them too, each
   with the box it is on, and `send_message` to one of them goes across. The agent there
-  reads who sent it and from which box, and its reply comes straight back.
+  sees the sending task and box. When both engines support tab replies, the message
+  also names the sending tab and gives a reply address. Copying that address into
+  `send_message` reaches the same conversation even if its tab number changes.
+  An older engine can provide a task-wide reply address. Within one task, an agent can
+  use `list_sessions` to find its sibling tabs and pass a tab’s address to `send_message`.
+  In OpenCode, that address follows the conversation selected in the session picker.
+  Messages wait while it is busy and count as delivered once OpenCode accepts them.
 - **A Lead that runs on a box sees them all:** its board covers every linked box, and it
   can message their tasks. There its message is weighed as a colleague's request, not
   as your own words, and it can't answer an agent's question for you: answer those from
   your Mac or your phone, which reach every box.
-- **A link can only read the board and send messages.** It gets task updates, never
-  terminal output, and the box it reaches refuses anything else: terminals, git,
-  deleting, installing, and speaking or answering as you.
+- **Pairing grants board reads and messaging.** Sharing the signed-in browser or
+  granting input on the whole desktop requires a separate grant on the host.
+  Both boxes must support browser sharing for the host to appear in Settings.
+  Terminal and git RPCs remain restricted to full clients.
 - **Each link is a pairing** of kind "box" on the box it reaches, listed under
-  **Access** there. Unpair it to cut that link; turning this off and on again sets it up
-  anew. The Mac sets the pairings up, since it holds every box: it asks the box being
+  **Access** there. Dragging a box to **Not linked** takes its links down and revokes
+  their pairings, and it stays out until you drag it back. A box added later starts
+  linked. The Mac sets the pairings up, since it holds every box: it asks the box being
   reached for a one-time code and hands it to the other box, which redeems it itself, so
   the token never comes through the Mac. An open box takes a link as it takes any
   device, and once you make it private, the Mac pairs the links to it.
 - **A box that's asleep or off the tailnet** is listed as unreachable, and a message to
-  one of its tasks fails with that reason. Boxes don't wake each other.
+  one of its tasks fails with that reason. Boxes don't wake each other. A box that falls
+  asleep under a link is waited for once, ten seconds, then dialled again in the
+  background.
 - **What a box needs:** v30, and a network port the other boxes can reach (the one Ateam
   Go uses). A box whose port listens on 127.0.0.1 behind Tailscale Serve, as on boxd,
   reports the tailnet address Serve forwards to it; one whose port listens on 127.0.0.1
@@ -534,9 +725,50 @@ every box this Mac holds to every other one:
   Tailscale runs in userspace mode (boxd again) can't dial the tailnet itself, so its
   links go through `tailscale nc`. If your tailnet policy limits which devices reach
   which, let the boxes reach each other on that port.
-- **Your Mac's own tasks** aren't part of it yet: boxes can't reach your Mac.
+- **Your Mac's own tasks** join when **This Mac** is in **Leads** or **Workers**: see the
+  next section.
+
+Taking a box out removes its links and revokes their pairings as each box reconnects to
+this Mac. Cleanup survives a desktop restart, and the two boxes can
+reconnect at different times. If an earlier desktop left links configured with the
+box links turned off, choose **Remove remaining links** in **Settings → Boxes** when
+the box is connected. This also handles links the Mac had never observed and
+unpaired links on older boxes. Updated boxes identify each stored link, so a
+replacement at the same address keeps its own configuration.
+A pairing whose link was already deleted by an earlier desktop can be unpaired
+under **Access** on the box that received it.
 
 The box keeps its links in `~/.ateam/links.json`, readable by you alone.
+
+### Let this Mac and your boxes reach each other (v40)
+
+A box can't dial your Mac: it sleeps, it has no port open, and a tailnet policy may let
+no box reach it. So the Mac joins from its own side. Link **This Mac** on the
+**Settings → Boxes** map, and on each connection the Mac already holds to a linked box,
+the box calls back down that same connection:
+
+- **Agents on this Mac reach the tasks on your boxes,** and agents on a box reach the
+  tasks on this Mac: `list_peers` lists them with the machine they are on, and
+  `send_message` goes across and its reply comes back.
+- **A Lead that runs on a box sees this Mac's tasks** on its board and can message them,
+  weighed as a colleague's request. It can't answer a question for you.
+- **The board link grants read and message access.** A linked box can see every
+  project and each task’s latest agent reply. Terminals, git operations, deleting
+  tasks and answering as you stay restricted. A paired box can also use Chrome
+  when you select this Mac as its browser host and approve a task session.
+  See [Use the Chrome profile on your Mac](#use-the-chrome-profile-on-your-mac).
+- **Only while Ateam is open on the Mac.** Closed, or with the lid shut, the box lists
+  the Mac as out of reach, and a message to one of its tasks fails saying so. Nothing is
+  queued. A Mac that goes to sleep says nothing, so the box finds out by asking: within
+  about half a minute, or at the first call, which waits ten seconds once. When the Mac
+  wakes it is taken back by itself.
+- **What a box needs:** v40. An older box is left out of both directions until it is
+  updated. No network port and no tailnet rule is needed: it works over SSH too.
+- **This Mac** starts unlinked, so nothing is shared until you link it: when the Lead
+  runs on it, choose **Link it** under **Leads**; otherwise drag its tile into **Workers**.
+
+Not part of it: this Mac's tasks don't show as rows in Ateam Go, which reads each box's
+own board.
 
 > **Without `--service`**, nothing re-launches the daemon after a reboot. That's fine
 > for desktop-only use — `ssh … ateam attach` starts one on demand — but it strands a
@@ -592,6 +824,7 @@ The connection menu surfaces the real error inline. Common ones:
 | **The same repo shows twice** on the board | Two copies of one repo merge into a single card by their GitHub `owner/name`, read from each clone's `origin` URL. A clone with no `origin` has no identity to match on, so it stays its own card: that is what you get when a folder is created with **New project** on the phone and the repo is cloned into it afterwards. Add the remote where it's missing (`git -C <repo> remote add origin <url>`) and the rows merge on the next board load. A box also has to be running a server new enough to repair its own rows, so update the box if its copy still shows separately. |
 | Board is empty after connecting | The box has no registered projects yet — add one from the box's filesystem via **Add project** (or register a repo path on the box). |
 | Agents run but commits fail | The box has no git identity — `git config --global user.name/user.email` (step 0). |
+| Antigravity says the board tools are unavailable | Ateam gives Antigravity its board tools through one plugin in `~/.gemini/config/plugins/ateam-board`, written when an Antigravity tab starts. It starts its tool servers with the CLI so they are ready for the first prompt; in an `agy` you start yourself it does nothing. Check that folder exists and that `agy plugin list` shows `ateam-board (enabled)`. A folder of that name Ateam did not write stops the launch with "Antigravity configuration already exists": move it aside. If the CLI asks for permission to call a board tool, approve that call in the terminal. |
 | The agent picker is empty | The agent CLI isn't on the box's **login** PATH: `ssh <box> "bash -lc 'command -v claude'"`. |
 | **"<Agent> isn't installed here"** when a task or loop starts | Exactly what it says, checked against the login shell the launch uses. It is normal for an agent that *used* to work: an uninstall, or a PATH that moved under a reboot, takes it away from a task or loop that is still pinned to it. Install it from the composer's agent picker (**Install** next to the greyed-out agent, which runs the official installer on that environment), or repoint the task/loop at an agent the machine has. Installing anywhere else works too — a terminal, `brew` — and the app picks it up without a restart. A loop keeps its task across the failure, so nothing accumulates while it is broken. |
 | The iOS app won't connect (but the desktop does) | The daemon is down — the desktop restarts one over SSH just by connecting, so it hides this. Check `systemctl status ateam` (or `--user`, depending on the unit); if it was OOM-killed, `journalctl -u ateam \| grep oom` shows it. See [Keeping the daemon alive](#keeping-the-daemon-alive). |

@@ -1,12 +1,12 @@
 import { describe, expect, it } from "bun:test";
 import { existsSync } from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { BinaryPresence } from "@ateam/agents";
 import { type AteamDb, repo } from "@ateam/db";
 import { gitFor } from "@ateam/git-core";
-import { CH, TASK_REMOVING_ERROR } from "@ateam/protocol";
+import { CH, TASK_REMOVING_ERROR, type TaskDTO, taskGlyphs } from "@ateam/protocol";
 // Reuse the db package's in-memory bun:sqlite test db (better-sqlite3 can't load
 // under Bun). Cross-package test helper — the DRY source of a test AteamDb.
 import { createTestDb } from "../../db/test/helpers/test-db";
@@ -14,6 +14,7 @@ import { createTestDb } from "../../db/test/helpers/test-db";
 import { makeTempRepoPair } from "../../git-core/test/helpers/temp-repo";
 import { createDispatcher } from "../src/dispatcher";
 import type { Engine } from "../src/engine";
+import { taskSessionAgents } from "../src/services";
 import { ResumeInFlightError, spawnAgentInTask } from "../src/sessions";
 import { WorktreeGuard } from "../src/worktree-guard";
 
@@ -423,12 +424,31 @@ describe("createDispatcher", () => {
 				agentSessionId: "conv-9",
 				cwd: dir,
 			});
-			repo.updateSession(db, reaped.id, { exitedAt: 1, exitReason: "reaped" });
+			repo.updateSession(db, reaped.id, { startedAt: 1, exitedAt: 2, exitReason: "reaped" });
+			await d.handle(CH.ptySpawnShell, [{ taskId: task.id }]);
+			const listedTask = async () => {
+				const [row] = (await d.handle(CH.tasksList, [task.projectId])) as TaskDTO[];
+				if (!row) throw new Error("task missing from board");
+				return row;
+			};
+			const sleeping = await listedTask();
+			expect(sleeping.agentIds).toEqual(["shell"]);
+			expect(taskGlyphs(sleeping)).toEqual(["claude", "shell"]);
 
 			const listed = (await d.handle(CH.ptyListRestorable, [task.id])) as Array<{
 				terminalId: string;
 			}>;
 			expect(listed.map((x) => x.terminalId)).toEqual(["term-reaped"]);
+
+			// Fail hook setup after the CLI probe succeeds, then retry the same tab.
+			const hooksDir = join(dir, ".claude");
+			await writeFile(hooksDir, "occupied");
+			await expect(
+				d.handle(CH.ptyRestoreSession, [{ taskId: task.id, terminalId: "term-reaped" }]),
+			).rejects.toThrow();
+			expect(repo.listRestorableSessions(db, task.id).map((s) => s.id)).toEqual([reaped.id]);
+			expect(repo.listSessionsByTask(db, task.id)).toHaveLength(2);
+			await rm(hooksDir);
 
 			const back = (await d.handle(CH.ptyRestoreSession, [
 				{ taskId: task.id, terminalId: "term-reaped" },
@@ -438,6 +458,7 @@ describe("createDispatcher", () => {
 			expect(spawned.at(-1)?.args?.join(" ")).toContain("claude --resume 'conv-9'");
 			expect(await d.handle(CH.ptyListRestorable, [task.id])).toEqual([]);
 			expect(repo.getSessionByTerminal(db, "term-reaped")?.exitReason).toBe("restored");
+			expect(taskGlyphs(await listedTask()).toSorted()).toEqual(["claude", "shell"]);
 		} finally {
 			await rm(dir, { recursive: true, force: true });
 		}
@@ -646,6 +667,11 @@ describe("createDispatcher", () => {
 				repo.updateSession(db, s.id, { exitedAt: 1, exitReason: "reaped" });
 			};
 			reapedTab("term-reaped", null);
+			const updates: string[][] = [];
+			engine.sendTaskUpdated = (id) => {
+				const sessions = taskSessionAgents(db, engine.services.pty, id);
+				updates.push(taskGlyphs({ agentId: "codex", ...sessions }));
+			};
 			const openSessions = () =>
 				repo
 					.listSessionsByTask(db, task.id)
@@ -667,8 +693,19 @@ describe("createDispatcher", () => {
 				release();
 				return rm(dir, { recursive: true, force: true });
 			};
-			return { reapedTab, spawned, release, openSessions, message, restore, cleanup };
+			return { reapedTab, spawned, release, openSessions, message, restore, cleanup, updates };
 		}
+
+		it("publishes one replacement icon when restoring a tab with no saved conversation ID", async () => {
+			const r = await racingCodex();
+			try {
+				r.release();
+				await r.restore();
+				expect(r.updates).toEqual([["codex"]]);
+			} finally {
+				await r.cleanup();
+			}
+		});
 
 		it("a restore gets the tab the message launch just opened", async () => {
 			const r = await racingCodex();
@@ -1026,6 +1063,14 @@ describe("createDispatcher", () => {
 				return t;
 			};
 			const vanished = mk("vanished", join(dir, "gone"), 210);
+			// The project folder is a repo with work of its own, and a task folder
+			// inside it is a plain folder again (its worktree removed, a tool's
+			// settings file written back). Its verdict must not count the project's.
+			await gitFor(dir).raw(["init", "-q"]);
+			await Bun.write(join(dir, "project-only.txt"), "p");
+			const strandedTree = join(dir, "stranded");
+			await Bun.write(join(strandedTree, ".claude", "settings.local.json"), "{}");
+			const stranded = mk("stranded", strandedTree, 5);
 			const cleanTree = join(dir, "clean");
 			await gitFor(dir).raw(["init", "-q", cleanTree]);
 			const clean = mk("clean", cleanTree, 2);
@@ -1048,6 +1093,12 @@ describe("createDispatcher", () => {
 				reason: "merged, worktree folder already gone",
 			});
 			expect(by(vanished.id).task.gitStatus).toBeNull();
+			// Folder there but no longer a worktree: as gone, said as such.
+			expect(by(stranded.id)).toMatchObject({
+				recommended: true,
+				reason: "merged, folder is no longer a git worktree",
+			});
+			expect(by(stranded.id).task.gitStatus).toBeNull();
 			// On disk and clean: the stored 2 gives way to what git status says.
 			expect(by(clean.id).recommended).toBe(true);
 			expect(by(clean.id).task.gitStatus?.dirty).toBe(0);
@@ -1144,6 +1195,54 @@ describe("pty sizing across clients", () => {
 		await d2.handle(CH.ptyResize, ["t", 11, 11]);
 		await d2.handle(CH.ptyWrite, ["t", "k"]);
 		expect(e.calls).toEqual(["resize t 10x10", "resize t 11x11", "write t k"]);
+	});
+
+	it("loops:delete archives the loop's task when a move asks, and only then", async () => {
+		const db = createTestDb();
+		const { engine, taskUpdated } = makeEngine(db);
+		(engine.services as unknown as { loopRunner: unknown }).loopRunner = {
+			describe: () => [],
+			deleteUserLoop: (id: string) => {
+				repo.deleteLoop(db, id);
+				return [];
+			},
+		};
+		const d = createDispatcher(engine);
+		const project = repo.upsertProject(db, { repoPath: "/r/m", name: "M", defaultBranch: "main" });
+		const seed = (n: string) => {
+			const task = repo.createTask(db, {
+				projectId: project!.id,
+				name: n,
+				slug: n,
+				branch: n,
+				baseBranch: "main",
+				worktreePath: `/r/m/.ateam/worktrees/${n}`,
+			});
+			repo.ensureLoop(db, {
+				id: `loop-${n}`,
+				definitionId: `loop-${n}`,
+				scopeKey: null,
+				kind: "user",
+				templateId: "agent-session",
+				name: n,
+				projectId: project!.id,
+				config: { prompt: "p", taskId: task.id },
+				enabled: true,
+			});
+			return task.id;
+		};
+		const moved = seed("moved");
+		const deleted = seed("deleted");
+
+		await d.handle(CH.loopsDelete, ["loop-moved", { archiveTask: true }]);
+		expect(repo.getTask(db, moved)?.archivedAt).toBeNumber();
+		expect(taskUpdated).toEqual([moved]);
+
+		// A plain delete, as the Loops panel's trash button sends it (and as an
+		// RPC carries a missing option: null), leaves the task as it was.
+		await d.handle(CH.loopsDelete, ["loop-deleted", null]);
+		expect(repo.getTask(db, deleted)?.archivedAt ?? null).toBeNull();
+		expect(repo.getLoop(db, "loop-deleted")).toBeUndefined();
 	});
 
 	describe("loop schedules", () => {

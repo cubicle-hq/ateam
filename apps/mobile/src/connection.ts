@@ -1,14 +1,11 @@
-// The phone's link to a box: open a WebSocket to the box's opt-in `ateam` WS
-// listener (reachable over Tailscale), handshake the protocol version, then bind
-// the full AteamApi over it. React Native can't spawn `ssh` like the desktop, but
-// it ships a WebSocket — and @ateam/protocol is pure TS, so buildAteamApi runs
-// here unchanged. This is the whole client: everything else is the shared contract.
+// The phone uses tailnet WebSockets or native SSH stdio for the same Ateam RPC.
 import {
 	type AteamApi,
 	type BrowserViewDTO,
 	browserViewUrl,
 	buildAteamApi,
 	CH,
+	type ClientTransport,
 	createRpcClient,
 	type LeadClient,
 	leadClient,
@@ -27,6 +24,7 @@ import {
 	tolerantRpc,
 	wsClientTransport,
 } from "@ateam/protocol";
+import type { SavedConnection } from "./storage";
 
 // A remote client owns no local dialogs or clipboard: folder-pick and image
 // attach flow over RPC (fs.listDir / util.writeImageBytes) instead, so this
@@ -37,11 +35,14 @@ export const mobileNative: NativeClientApi = {
 	pickFiles: async () => [],
 	attachImages: async () => ({ mode: "none" as const }),
 	attachClipboardImage: async () => ({ mode: "none" as const }),
+	deliverFiles: async (_terminalId, paths) => ({ paths }),
 	openProject: async () => {},
 	boundProjectId: () => null,
 };
 
 export interface Connection {
+	/** Reach a loopback service through SSH, or the box address on a tailnet. */
+	httpUrl?(port: number): Promise<string>;
 	api: AteamApi;
 	/** The RPC under `api`, read through tolerantRpc: what the merged board
 	 *  (src/fleet.ts) routes this box's share of every call to. */
@@ -91,6 +92,7 @@ export interface Connection {
 }
 
 export interface ConnectOptions {
+	browserHost?: (url: string) => Promise<Connection | undefined>;
 	/**
 	 * Fired once when the socket drops on its OWN (network flip, box restart, NAT
 	 * reap) — NOT when the app calls `close()`. The app uses this to auto-reattach
@@ -99,35 +101,130 @@ export interface ConnectOptions {
 	onClose?: () => void;
 	/** This phone's device token for the box, when it is paired with it (v29). */
 	token?: string;
+	/** What the socket did, for the phone's connection log (src/conn-log.ts). */
+	log?: (event: string) => void;
+	/** The waits below, shortened by a test. */
+	timing?: { stallProbeMs?: number; pingTimeoutMs?: number };
 }
+
+/** What a call rejects with when its socket is gone (packages/protocol/src/rpc.ts). */
+export const RPC_CLOSED = "RPC connection closed";
 
 const CONNECT_TIMEOUT_MS = 15_000;
 const PING_TIMEOUT_MS = 4_000;
+// A call still unanswered after this long has the socket probed there and then,
+// rather than at the next keepalive: a half-open socket otherwise held a screen on
+// its spinner, the box still shown as connected, for up to 19 s.
+const STALL_PROBE_MS = 5_000;
 
-/** Connect to `ws://host:port` (the box's Tailscale address + WS port). */
-export async function connect(url: string, opts: ConnectOptions = {}): Promise<Connection> {
-	const client = wsClientTransport(url);
-	const rpc = createRpcClient(client.transport);
+/**
+ * A transport this file can declare gone. Closing a socket whose far end no longer
+ * answers starts a closing handshake that nothing completes, so its close event can
+ * come long after (or never): the calls in flight kept waiting and the box kept
+ * showing as connected. `kill` fires the close handlers now, once; the socket's own
+ * event, should it come later, is then ignored.
+ */
+function killable(t: ClientTransport): { transport: ClientTransport; kill(): void } {
+	const handlers: (() => void)[] = [];
+	let gone = false;
+	const kill = () => {
+		if (gone) return;
+		gone = true;
+		for (const h of handlers) h();
+	};
+	t.onClose?.(kill);
+	return {
+		transport: {
+			send: (frame) => t.send(frame),
+			onFrame: (handler) => t.onFrame(handler),
+			onClose: (handler) => void handlers.push(handler),
+		},
+		kill,
+	};
+}
+
+/** Connect using the saved transport, retaining URL support for tailnet callers. */
+export async function connect(
+	address: string | SavedConnection,
+	opts: ConnectOptions = {},
+): Promise<Connection> {
+	const url =
+		typeof address === "string" ? address : `ws://${address.host}:${address.port || "8787"}`;
+	const client =
+		typeof address !== "string" && address.ssh
+			? await (await import("./ssh")).sshClient(address)
+			: wsClientTransport(url);
+	const httpUrl = async (port: number) => {
+		if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("Invalid port");
+		return "httpUrl" in client ? client.httpUrl(port) : `http://${boxHost(url)}:${port}`;
+	};
+	const wire = killable(client.transport);
+	const raw = createRpcClient(wire.transport);
+	const pingMs = opts.timing?.pingTimeoutMs ?? PING_TIMEOUT_MS;
+	const stallMs = opts.timing?.stallProbeMs ?? STALL_PROBE_MS;
 
 	// Distinguish an app-initiated close() from an unexpected drop: only the latter
 	// should trigger a reattach. Registered before the handshake so a drop mid-connect
 	// is still classified correctly (the throw path below sets `intentional`).
 	let intentional = false;
-	client.transport.onClose?.(() => {
+	let gone = false;
+	// Set by `shut`: a close that follows is this file's doing, not the socket's own.
+	let shutting = false;
+	wire.transport.onClose?.(() => {
+		gone = true;
+		if (!intentional && !shutting) opts.log?.("socket closed on its own");
 		if (!intentional) opts.onClose?.();
 	});
+	// The socket is closed and declared gone at once: the calls in flight reject and
+	// `onClose` fires now, not when (if ever) the socket's own close event arrives.
+	const shut = () => {
+		shutting = true;
+		clearInterval(keepalive);
+		client.close();
+		wire.kill();
+	};
+	let keepalive: ReturnType<typeof setInterval> | undefined;
+	// One probe at a time: a timed handshake, the socket shut if it goes unanswered.
+	let probing = false;
+	const probe = (why: string) => {
+		if (probing || gone) return;
+		probing = true;
+		withTimeout(serverHandshake(raw), pingMs).then(
+			() => {
+				probing = false;
+			},
+			() => {
+				if (!gone) opts.log?.(`no answer in ${pingMs} ms (${why}): socket closed`);
+				shut();
+			},
+		);
+	};
+	// Every call the app makes goes through here. One that is slow to answer has the
+	// socket probed (a slow call on a live socket just carries on); one made after the
+	// socket is gone rejects, where it would otherwise wait on a reply forever.
+	const rpc: RpcClient = {
+		on: raw.on,
+		call(method, args) {
+			if (gone) return Promise.reject(new Error(RPC_CLOSED));
+			const p = raw.call(method, args);
+			const timer = setTimeout(() => probe(`${method} unanswered for ${stallMs} ms`), stallMs);
+			const done = () => clearTimeout(timer);
+			p.then(done, done);
+			return p;
+		},
+	};
 
 	let info: SystemInfo;
 	try {
 		// A bad host / firewalled port leaves the socket hanging with no error, so
 		// cap the handshake — the UI must not wait forever on connect.
-		info = await withTimeout(serverHandshake(rpc, opts.token), CONNECT_TIMEOUT_MS);
+		info = await withTimeout(serverHandshake(raw, opts.token), CONNECT_TIMEOUT_MS);
 		// A locked box gives an unpaired phone nothing but a way to pair: say so
 		// rather than hold a connection that can't be used.
 		if (info.pairing?.state === "needed") throw new Error(NEEDS_PAIRING);
 	} catch (err) {
 		intentional = true; // a failed connect isn't a drop to reattach from
-		client.close();
+		shut();
 		throw err;
 	}
 	// A skew is no longer a refusal. Refusing was total: it made a box on last
@@ -142,28 +239,32 @@ export async function connect(url: string, opts: ConnectOptions = {}): Promise<C
 	// timeout with no close event — a later RPC then hangs forever. A periodic cheap
 	// call (system:hello) keeps outbound traffic flowing so the mapping stays live.
 	// 15s is well under typical NAT/WireGuard (25s) timeouts. Cleared on close.
-	const keepalive = setInterval(() => {
-		void serverHandshake(rpc).catch(() => {});
-	}, 15_000);
+	keepalive = setInterval(() => probe("keepalive"), 15_000);
 
 	// The box's browser view answers on the box's tailnet address, the same host
 	// this socket dialed, so the engine's port is all it takes to reach it.
 	const native: NativeClientApi = {
 		...mobileNative,
 		browserView: async (taskId) => {
-			const view = (await rpc.call(CH.browserView, [taskId])) as BrowserViewDTO;
-			return {
-				url: browserViewUrl(
-					`http://${boxHost(url)}:${view.port}`,
-					view.password,
-					view.controlToken,
-				),
-			};
+			let view = (await rpc.call(CH.browserView, [taskId, true])) as
+				| BrowserViewDTO
+				| { host: string };
+			if ("host" in view) {
+				const owner = await opts.browserHost?.(view.host);
+				if (!owner?.httpUrl)
+					throw new Error(`Connect this phone to the shared browser host ${view.host} to view it.`);
+				view = (await owner.rpc.call(CH.sharedBrowserView)) as BrowserViewDTO;
+				return {
+					url: browserViewUrl(await owner.httpUrl(view.port), view.password, view.controlToken),
+				};
+			}
+			return { url: browserViewUrl(await httpUrl(view.port), view.password, view.controlToken) };
 		},
 	};
 
 	const tolerant = tolerantRpc(rpc, info.protocolVersion);
 	return {
+		httpUrl,
 		api: buildAteamApi(tolerant, native),
 		rpc: tolerant,
 		info,
@@ -175,17 +276,18 @@ export async function connect(url: string, opts: ConnectOptions = {}): Promise<C
 				rpc.call(CH.projectsClone, [{ cloneUrl }]) as Promise<ProjectDTO>,
 		},
 		lead: leadClient(rpc),
-		pairing: info.pairing,
+		pairing: typeof address !== "string" && address.ssh ? undefined : info.pairing,
 		lock: (label: string) => pairingClient(rpc).lock(label, "phone"),
 		ping: () =>
-			withTimeout(serverHandshake(rpc), PING_TIMEOUT_MS).then(
-				() => true,
-				() => false,
-			),
+			gone
+				? Promise.resolve(false)
+				: withTimeout(serverHandshake(raw), pingMs).then(
+						() => true,
+						() => false,
+					),
 		close: () => {
 			intentional = true;
-			clearInterval(keepalive);
-			client.close();
+			shut();
 		},
 	};
 }

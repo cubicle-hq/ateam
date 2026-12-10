@@ -13,6 +13,7 @@ import { safeStorage } from "electron";
 
 /** The provider credentials, kept encrypted at rest (never in the renderer). */
 export interface ProviderSecrets {
+	fireworksApiKey?: string;
 	hetznerToken?: string;
 	tailscaleAuthKey?: string;
 	/** Wake providers' account inputs (their API key), by provider id. */

@@ -29,6 +29,7 @@ function fakeBoard() {
 	};
 	const board: BoardHandlers = {
 		get: async () => ({ tasks: [{ taskId: "t1" }] }),
+		listSessions: async (caller) => [{ terminalId: caller, you: true }],
 		createSession: async (req) => {
 			calls.createSession.push(req);
 			return { taskId: "t1", terminalId: "new-terminal", agent: req.agent };
@@ -101,6 +102,7 @@ describe("dispatchMcp", () => {
 			);
 			expect(names).toEqual([
 				"get_board",
+				"list_sessions",
 				"create_session",
 				"set_status",
 				"set_waiting",
@@ -137,6 +139,20 @@ describe("dispatchMcp", () => {
 			expect(result.content[0].type).toBe("text");
 			expect(result.content[0].text).toContain("t1");
 		}
+	});
+
+	it("get_board names the caller only when it is a verified agent (its proposals are listed then)", async () => {
+		const { board } = fakeBoard();
+		const asked: (string | undefined)[] = [];
+		board.get = async (caller) => {
+			asked.push(caller);
+			return { tasks: [] };
+		};
+		const get = rpc("tools/call", { name: "get_board", arguments: {} }, 2);
+		await dispatchMcp(get, board, { callerTerminalId: "term-1", callerVerified: true });
+		await dispatchMcp(get, board, { callerTerminalId: "term-1", callerVerified: false });
+		await dispatchMcp(get, board);
+		expect(asked).toEqual(["term-1", undefined, undefined]);
 	});
 
 	it("tools/call set_status threads the caller terminal id through as a self-move", async () => {
@@ -189,7 +205,7 @@ describe("create_session", () => {
 
 	it("creates each kind of session for the authenticated caller and returns its handle", async () => {
 		const { board, calls } = fakeBoard();
-		for (const agent of ["shell", "claude", "codex", "opencode"]) {
+		for (const agent of ["shell", "claude", "codex", "opencode", "antigravity"]) {
 			const args = agent === "shell" ? { agent } : { agent, prompt: "review the diff" };
 			const r = result(await dispatchMcp(call(args), board, verified));
 			expect(r.isError).toBe(false);
@@ -319,8 +335,19 @@ describe("peer tools", () => {
 			);
 			expect(r?.isError).toBe(true);
 			expect(text(await dispatchMcp(call("list_peers"), board, ctx))?.isError).toBe(true);
+			expect(text(await dispatchMcp(call("list_sessions"), board, ctx))?.isError).toBe(true);
 		}
 		expect(calls.sendMessage).toHaveLength(0);
+	});
+
+	it("lists only the verified caller's sessions", async () => {
+		const { board } = fakeBoard();
+		const ctx = { callerTerminalId: "term-1", callerVerified: true };
+		const got = text(await dispatchMcp(call("list_sessions"), board, ctx));
+		expect(got?.content[0]?.text).toBe(JSON.stringify([{ terminalId: "term-1", you: true }]));
+		expect(
+			text(await dispatchMcp(call("list_sessions", { taskId: "t2" }), board, ctx))?.isError,
+		).toBe(true);
 	});
 
 	it("send_message passes the verified caller as the sender", async () => {

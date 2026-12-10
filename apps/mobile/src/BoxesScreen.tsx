@@ -42,6 +42,7 @@ import {
 } from "./boxes";
 import { ProviderIcon } from "./ProviderIcon";
 import { ScanQrIcon } from "./ScanQrIcon";
+import { openTailscale, useTailnet } from "./tailnet";
 import { C, CONTENT_MAX } from "./theme";
 
 /** How far a card slides open, per action behind it (Edit, Remove, and Lead). */
@@ -65,6 +66,7 @@ export function BoxesScreen({
 	onAdd,
 	onDemo,
 	onBoxTerminal,
+	onPreview,
 	onSettings,
 	onPair,
 	onScan,
@@ -98,11 +100,12 @@ export function BoxesScreen({
 	onSetProvider: (box: SavedBox) => void;
 	onRemove: (box: SavedBox) => void;
 	/** Make this the box whose Lead the phone talks to. */
-	onLeadBox: (box: SavedBox) => void;
+	onLeadBox?: (box: SavedBox) => void;
 	onAdd: () => void;
 	onDemo: () => void;
 	/** Open a connected box's own terminal (outside every project). */
 	onBoxTerminal: (box: SavedBox) => void;
+	onPreview: (box: SavedBox) => void;
 	/** Open this box’s configuration and security settings. */
 	onSettings: (box: SavedBox) => void;
 	/** Pair this phone with a locked box using a one-time code. */
@@ -114,6 +117,8 @@ export function BoxesScreen({
 }) {
 	// With one box there's nothing to choose: its Lead is the Lead.
 	const choosingLead = boxes.length > 1;
+	// Tailscale is the phone's, not a box's: only the boxes reached over it say so.
+	const tailnet = useTailnet();
 	return (
 		<View style={styles.root}>
 			<StatusBar barStyle="light-content" backgroundColor={C.bg} />
@@ -135,7 +140,7 @@ export function BoxesScreen({
 					onPress={onAdd}
 					hitSlop={8}
 					accessibilityRole="button"
-					accessibilityLabel="Add a Tailscale box"
+					accessibilityLabel="Add a box"
 				>
 					<Feather name="plus" size={18} color={C.ink} />
 				</Pressable>
@@ -165,6 +170,7 @@ export function BoxesScreen({
 								asked={link.asked}
 								asleep={asleep}
 								failure={link.state === "down" && !asleep && !making ? link.error : null}
+								tailscaleOff={!box.ssh && !live && tailnet === false}
 								note={making ? "Setting itself up on Hetzner, about 4 minutes" : null}
 								// A try in the background shows only as the spinner; the steps are for one asked for.
 								steps={link.asked ? link.steps : []}
@@ -176,8 +182,9 @@ export function BoxesScreen({
 								onEdit={() => onEdit(box)}
 								onSetProvider={needsProvider(box, link) ? () => onSetProvider(box) : undefined}
 								onRemove={() => onRemove(box)}
-								onLead={choosingLead && !isLead ? () => onLeadBox(box) : undefined}
+								onLead={choosingLead && onLeadBox && !isLead ? () => onLeadBox(box) : undefined}
 								onTerminal={live ? () => onBoxTerminal(box) : undefined}
+								onPreview={live ? () => onPreview(box) : undefined}
 								onSettings={() => onSettings(box)}
 								onPair={(code) => onPair(box, code)}
 								onScan={onScan}
@@ -186,9 +193,9 @@ export function BoxesScreen({
 					})}
 
 					<Text style={styles.hint}>
-						{choosingLead
-							? "Swipe left on a box to edit it, remove it from this list, or talk to its Lead."
-							: "Swipe left on a box to edit it or remove it from this list."}
+						{choosingLead && onLeadBox
+							? "Swipe left on a box for preview, edit, remove, or its Lead."
+							: "Swipe left on a box for preview, edit, and remove."}
 					</Text>
 
 					{/* An error about one box is on its card; this is for the rest (a key that didn't save). */}
@@ -224,6 +231,7 @@ function BoxCard({
 	asked,
 	asleep,
 	failure,
+	tailscaleOff,
 	note,
 	steps,
 	lead,
@@ -236,6 +244,7 @@ function BoxCard({
 	onRemove,
 	onLead,
 	onTerminal,
+	onPreview,
 	onSettings,
 	onPair,
 	onScan,
@@ -250,6 +259,8 @@ function BoxCard({
 	asleep: boolean;
 	/** Why the last attempt to reach this box failed, or null. */
 	failure: string | null;
+	/** Reached over Tailscale, not connected, and Tailscale is off on this phone. */
+	tailscaleOff: boolean;
 	/** What the box is doing, in place of where it is (one being set up). */
 	note: string | null;
 	/** What reaching this box went through; empty when it isn't being reached. */
@@ -268,13 +279,15 @@ function BoxCard({
 	onLead?: () => void;
 	/** The box's terminal; only on a connected box's card. */
 	onTerminal?: () => void;
+	onPreview?: () => void;
 	onSettings: () => void;
 	/** Pair this phone with the box using a code (shown when it's locked to others). */
 	onPair: (code: string) => Promise<void>;
 	/** Scan the code with the camera instead. */
 	onScan: () => void;
 }) {
-	const actionsWidth = ACTION_WIDTH * (onLead ? 3 : 2);
+	const actionsWidth =
+		(onPreview && onLead ? 64 : ACTION_WIDTH) * (2 + (onLead ? 1 : 0) + (onPreview ? 1 : 0));
 	// The responder below is made once, so it reads the width through a ref too.
 	const width = useRef(actionsWidth);
 	width.current = actionsWidth;
@@ -350,6 +363,20 @@ function BoxCard({
 					accessibilityElementsHidden={!open}
 					importantForAccessibility={open ? "auto" : "no-hide-descendants"}
 				>
+					{onPreview ? (
+						<Pressable
+							style={[styles.action, styles.editAction]}
+							accessibilityRole="button"
+							accessibilityLabel={`Preview a port on ${title}`}
+							onPress={() => {
+								onOpenChange(false);
+								onPreview();
+							}}
+						>
+							<Feather name="globe" size={16} color={C.ink} />
+							<Text style={styles.editText}>Preview</Text>
+						</Pressable>
+					) : null}
 					{onLead ? (
 						<Pressable
 							style={[styles.action, styles.editAction]}
@@ -408,6 +435,7 @@ function BoxCard({
 							{ name: "activate" },
 							{ name: "settings", label: "Box settings" },
 							...(onTerminal ? [{ name: "terminal", label: "Box terminal" }] : []),
+							...(onPreview ? [{ name: "preview", label: "Preview a port" }] : []),
 							...(onLead ? [{ name: "lead", label: "Talk to this box's Lead" }] : []),
 							{ name: "edit", label: "Edit" },
 							{ name: "remove", label: "Remove from this list" },
@@ -418,6 +446,7 @@ function BoxCard({
 							else if (action === "remove") onRemove();
 							else if (action === "settings") onSettings();
 							else if (action === "terminal") onTerminal?.();
+							else if (action === "preview") onPreview?.();
 							else if (action === "lead") onLead?.();
 							else if (!(reaching && asked)) onPress();
 						}}
@@ -478,6 +507,9 @@ function BoxCard({
 				// Before the steps: a tap that ends in this keeps them, and the code field
 				// is what the card is for now.
 				<PairTray onPair={onPair} onScan={onScan} />
+			) : tailscaleOff && !reaching ? (
+				// Ahead of the steps and the provider: no try reaches it until this is fixed.
+				<TailscaleTray />
 			) : tray && (reaching || !onSetProvider) ? (
 				<StepTray steps={steps} failure={failure} onCancel={reaching ? onCancel : null} />
 			) : onSetProvider ? (
@@ -485,6 +517,26 @@ function BoxCard({
 				// above says what happened, this says what to do about it.
 				<ProviderTray onSetProvider={onSetProvider} />
 			) : null}
+		</View>
+	);
+}
+
+/** Under a box reached over Tailscale while Tailscale is off on this phone. */
+function TailscaleTray() {
+	return (
+		<View style={styles.tray}>
+			<Text style={styles.trayNote}>
+				Tailscale is off on this phone, so a box on your tailnet can't be reached.
+			</Text>
+			<View style={styles.pairRow}>
+				<Pressable
+					style={[styles.pairBtn, styles.scanBtn]}
+					onPress={openTailscale}
+					accessibilityRole="button"
+				>
+					<Text style={styles.trayBtnText}>Turn on Tailscale</Text>
+				</Pressable>
+			</View>
 		</View>
 	);
 }
@@ -534,8 +586,8 @@ function PairTray({
 	return (
 		<View style={styles.tray}>
 			<Text style={styles.trayText}>
-				Private to its paired devices. Type or scan a code from Pair a phone on your Mac (Settings,
-				Boxes). The box's installer prints one too, and so does `ateam pair` on the box.
+				Private to its paired devices. Type or scan a code from Settings &gt; Boxes &gt; Pair a
+				phone on your Mac, or run `ateam pair` on the box.
 			</Text>
 			<View style={styles.pairRow}>
 				<TextInput

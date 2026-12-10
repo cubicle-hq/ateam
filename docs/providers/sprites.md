@@ -83,6 +83,7 @@ filled in; you pick the repositories and paste the token into Ateam, which hands
 | Pull requests: read and write | `gh pr view`, `gh pr create`, `gh pr merge` |
 | Issues: read and write | list a project's issues, file one |
 | Commit statuses: read | see CI that reports statuses, so the merge queue waits for it |
+| Actions: read | `gh run view --log-failed`: read why a CI run failed |
 
 Workflows stays off: an agent that can edit `.github/workflows` can reach the repo's
 Actions secrets. Fine-grained tokens can't call the Checks API, which Ateam doesn't use.
@@ -176,6 +177,10 @@ Pick **`mybox.sprite`** in the connection switcher. Connecting wakes the Sprite 
 was paused: about 2s from cold.
 
 ## iOS
+
+Ateam Go's Create a box → **Sprites** links here, so this section is what a phone user
+follows. Its **Add it by its tailnet address** opens Add a box on Tailscale with the
+provider set to Sprites, for the phone to wake the Sprite with your Sprites token.
 
 The phone reaches a Sprite over Tailscale. **Set up phone access**, under Access on the
 box's page in Settings → Boxes (Ateam 0.1.88 or later), does it: Ateam runs the installer

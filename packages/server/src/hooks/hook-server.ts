@@ -1,6 +1,7 @@
 import { EventEmitter } from "node:events";
 import http from "node:http";
 import { describeMergeResult, type MergeEnqueueDTO } from "@ateam/protocol";
+import { type BrowserReply, type BrowserService, MAX_BROWSER_BYTES } from "../shared-browser";
 import { type BoardHandlers, dispatchMcp } from "./board-mcp";
 
 export type { BoardHandlers };
@@ -91,15 +92,28 @@ export type MergeHandler = (e: MergeRequestEvent) => Promise<MergeEnqueueDTO | n
 export type FollowUpResolver = (terminalId: string, eventType: string) => string | undefined;
 
 /**
+ * Asks whether a turn that is starting (the user's prompt, notify.sh's
+ * UserReply) should carry a note for the agent: news it was not woken for, such
+ * as what the user did with its proposals (proposals.ts). Consuming is the
+ * resolver's job.
+ */
+export type TurnNoteResolver = (terminalId: string) => string | undefined;
+
+/**
  * The peer inbox behind `/inbox/wait` (see peer-messages.ts): token checks and
  * the long-poll a listener holds open. `/inbox/user/*` is the Claude mod's: the
  * user's own words, leased until it acks them.
  */
 export interface PeerInboxHandlers {
 	verify(terminalId: string, token: string): boolean;
-	wait(terminalId: string): {
+	wait(
+		terminalId: string,
+		conversationId?: string,
+		generation?: number,
+		openCode?: "idle" | "busy" | "home",
+	): {
 		result: Promise<
-			| { kind: "message"; text: string }
+			| { kind: "message"; text: string; deliveryId?: string; messageId?: string }
 			| { kind: "timeout" }
 			| { kind: "superseded" }
 			| { kind: "gone" }
@@ -115,7 +129,7 @@ export interface PeerInboxHandlers {
 		>;
 		cancel: () => void;
 	};
-	ackUser(terminalId: string, deliveryId: string, entered: boolean): boolean;
+	ackUser(terminalId: string, deliveryId: string, entered: boolean, drop?: string): boolean;
 }
 
 /** Claude Code's PermissionRequest hook, held open until someone decides
@@ -158,13 +172,24 @@ export interface HookServerStartOptions {
  *   settles: 200 merged, 409 not merged (the body says why), 404 no such task.
  * GET-with-query is trivial to emit from a shell hook with no JSON escaping.
  */
+type BrowserRelay = (
+	terminalId: string,
+	service: BrowserService,
+	body: string,
+	signal: AbortSignal,
+) => Promise<BrowserReply>;
 export class HookServer extends EventEmitter {
 	private server?: http.Server;
 	private board?: BoardHandlers;
 	private followUp?: FollowUpResolver;
+	private turnNote?: TurnNoteResolver;
 	private merge?: MergeHandler;
 	private inbox?: PeerInboxHandlers;
 	private permission?: PermissionHandler;
+	private browserRelay?: BrowserRelay;
+	setBrowserRelay(handler: BrowserRelay): void {
+		this.browserRelay = handler;
+	}
 	port = 0;
 
 	/** Wire Claude's permission prompts to the clients (`/hook/permission`). */
@@ -192,6 +217,11 @@ export class HookServer extends EventEmitter {
 		this.followUp = resolve;
 	}
 
+	/** Wire the note a starting turn carries in (`additionalContext`). */
+	setTurnNoteResolver(resolve: TurnNoteResolver): void {
+		this.turnNote = resolve;
+	}
+
 	async start(preferred?: number, opts: HookServerStartOptions = {}): Promise<number> {
 		this.server = http.createServer((req, res) => {
 			const json = (status: number, body: unknown) => {
@@ -200,6 +230,48 @@ export class HookServer extends EventEmitter {
 			};
 			try {
 				const url = new URL(req.url ?? "/", "http://127.0.0.1");
+
+				const browser = /^\/shared-browser\/([a-f0-9-]{36})\/(taskwindow|desktop)$/.exec(
+					url.pathname,
+				);
+				if (browser) {
+					if (req.method !== "POST") return json(405, { error: "POST required" });
+					const [, terminalId, service] = browser;
+					if (
+						!terminalId ||
+						!this.browserRelay ||
+						(req.headers.origin && !LOCAL_ORIGIN.test(req.headers.origin)) ||
+						!req.headers.authorization?.startsWith("Bearer ") ||
+						!this.inbox?.verify(terminalId, req.headers.authorization.slice(7))
+					)
+						return json(403, { error: "Unauthorized browser request" });
+					const relay = this.browserRelay;
+					const caller = new AbortController();
+					res.once("close", () => {
+						if (!res.writableEnded) caller.abort();
+					});
+					void (async () => {
+						const chunks: Buffer[] = [];
+						let size = 0;
+						for await (const chunk of req) {
+							size += chunk.length;
+							if (size > MAX_BROWSER_BYTES)
+								return json(413, { error: "Browser request too large" });
+							chunks.push(chunk);
+						}
+						const result = await relay(
+							terminalId,
+							service as BrowserService,
+							Buffer.concat(chunks).toString("utf8"),
+							caller.signal,
+						);
+						res.writeHead(result.status, { "content-type": "application/json" });
+						res.end(result.body);
+					})().catch((err) =>
+						json(502, { error: err instanceof Error ? err.message : "Browser request failed" }),
+					);
+					return;
+				}
 
 				// MCP endpoint (Streamable HTTP). Both the organizer loop and a
 				// task's own session reach the board tools here; the caller's
@@ -339,11 +411,23 @@ export class HookServer extends EventEmitter {
 						res.end();
 						return;
 					}
-					const { result, cancel } = this.inbox.wait(terminalId);
+					const state = url.searchParams.get("state");
+					const { result, cancel } = this.inbox.wait(
+						terminalId,
+						url.searchParams.get("conversationId") ?? undefined,
+						Number(url.searchParams.get("generation")) || undefined,
+						state === "idle" || state === "busy" || state === "home" ? state : undefined,
+					);
 					res.on("close", cancel);
 					result.then((o) => {
 						if (res.writableEnded || res.destroyed) return;
 						if (o.kind === "message") {
+							if (o.deliveryId)
+								return json(200, {
+									deliveryId: o.deliveryId,
+									messageId: o.messageId,
+									text: o.text,
+								});
 							res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
 							res.end(o.text);
 						} else {
@@ -357,8 +441,9 @@ export class HookServer extends EventEmitter {
 				// The Claude mod (agent-setup): the user's own words for this
 				// terminal, which it submits as the user's prompt. Same answers as
 				// /inbox/wait, the 200 a JSON { deliveryId, text } it then acks with
-				// POST /inbox/user/ack?deliveryId=&entered=1|0 (204, or 404 for a
-				// lease this terminal does not hold).
+				// POST /inbox/user/ack?deliveryId=&entered=1|0, with &drop= Claude's
+				// reason when it dropped the prompt (204, or 404 for a lease this
+				// terminal does not hold).
 				if (url.pathname === "/inbox/user/wait" || url.pathname === "/inbox/user/ack") {
 					const terminalId = url.searchParams.get("terminalId") ?? "";
 					const token = (req.headers["x-ateam-terminal-token"] as string | undefined) ?? "";
@@ -371,7 +456,8 @@ export class HookServer extends EventEmitter {
 					if (req.method === "POST" && url.pathname === "/inbox/user/ack") {
 						const deliveryId = url.searchParams.get("deliveryId") ?? "";
 						const entered = url.searchParams.get("entered") === "1";
-						res.writeHead(this.inbox.ackUser(terminalId, deliveryId, entered) ? 204 : 404);
+						const drop = url.searchParams.get("drop") ?? undefined;
+						res.writeHead(this.inbox.ackUser(terminalId, deliveryId, entered, drop) ? 204 : 404);
 						res.end();
 						return;
 					}
@@ -439,6 +525,16 @@ export class HookServer extends EventEmitter {
 						const followUp = terminalId ? this.followUp?.(terminalId, eventType) : undefined;
 						if (followUp) {
 							return json(200, { decision: "block", reason: followUp });
+						}
+						// A turn the user's prompt starts can carry a note in, which
+						// UserPromptSubmit's output schema (Claude Code's, and Codex's,
+						// which shares it) adds to the model's context with the prompt.
+						const note =
+							terminalId && eventType === "UserReply" ? this.turnNote?.(terminalId) : undefined;
+						if (note) {
+							return json(200, {
+								hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: note },
+							});
 						}
 						res.writeHead(204);
 						res.end();

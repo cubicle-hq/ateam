@@ -1,25 +1,31 @@
 // Task creation and terminal launch, shared by RPC, the board MCP and Loops.
 // Every agent session uses the same launch path as the composer.
 import { randomUUID } from "node:crypto";
-import { join } from "node:path";
+import { homedir } from "node:os";
+import { join, resolve } from "node:path";
 import { agentCommand, getAgent, latestSessionInDir, probeAgentBinary } from "@ateam/agents";
 import { repo, type Task } from "@ateam/db";
 import { createTask as gitCreateTask, seedWorktree } from "@ateam/git-core";
+import { type AgentStatus, type Effort, isEffort, resolveEffort, runsAgent } from "@ateam/protocol";
+import { readAgentEffort } from "./agent-effort";
 import {
 	BOARD_MCP_TOOLS,
 	buildAgentEnv,
 	claudeModDir,
 	codexBoardMcpArgs,
 	codexHookArgs,
+	customOpenCodeTuiConfig,
 	ensureBoardMcpConfig,
 	ensureClaudeHooks,
 	peerToken,
 	removeAteamCodexHooks,
 } from "./agent-setup";
+import { ensureAntigravityPlugin, removeWorktreePlugin } from "./agent-setup/antigravity";
 import { desktopMcpConfig, taskwindowMcpConfig } from "./browser";
 import { codexThreadIsConversation, latestCodexThreadInDir } from "./codex-threads";
 import { shell } from "./headless";
 import { refreshLoginPath } from "./login-env";
+import { liveAgent } from "./pty/agent-quit";
 import type { Services } from "./services";
 import { labelTask } from "./task-labels";
 import { askConfiguredTextModel } from "./text-model";
@@ -32,6 +38,7 @@ export { shell };
 export interface SpawnAgentInput {
 	taskId: string;
 	agentId: string;
+	effort?: Effort;
 	yolo?: boolean;
 	resume?: boolean;
 	agentMode?: boolean;
@@ -43,6 +50,13 @@ export interface SpawnAgentInput {
 	 * which can only ever reach the newest conversation in the worktree.
 	 */
 	resumeSessionId?: string;
+	/**
+	 * A new conversation standing in for one the agent's CLI would not reopen
+	 * (peer-messages.ts, startFresh). To the task it is still a resume: its
+	 * prompt is a message to the task, not what the task is about, so it writes
+	 * no description, names nothing and ends no wait.
+	 */
+	standIn?: boolean;
 	/**
 	 * One extra turn to take right after the first response, delivered through
 	 * the agent's own turn-end hook (see `follow-ups.ts`). A slash command and a
@@ -87,13 +101,7 @@ export async function createSessionInCallerTask(
 	input: { callerTerminalId: string; agent: string; prompt?: string },
 ): Promise<{ taskId: string; terminalId: string; agent: string }> {
 	const caller = repo.getSessionByTerminal(services.db, input.callerTerminalId);
-	if (
-		!caller ||
-		caller.agentId === "shell" ||
-		caller.status === "stopped" ||
-		caller.exitedAt != null ||
-		!services.pty.has(caller.terminalId)
-	) {
+	if (!caller || !liveAgent(caller, (id) => services.pty.has(id))) {
 		throw new Error("only a live agent working in a task can create a session");
 	}
 	const task = repo.getTask(services.db, caller.taskId);
@@ -260,13 +268,7 @@ export function liveTabOn(
 ): { terminalId: string } | undefined {
 	const open = repo
 		.listSessionsByTask(services.db, taskId)
-		.find(
-			(s) =>
-				s.agentSessionId === conversationId &&
-				s.exitedAt == null &&
-				s.status !== "stopped" &&
-				services.pty.has(s.terminalId),
-		);
+		.find((s) => s.agentSessionId === conversationId && liveAgent(s, (id) => services.pty.has(id)));
 	return open ? { terminalId: open.terminalId } : undefined;
 }
 
@@ -296,14 +298,24 @@ export function isCodexSideThreadEvent(
  * turn's end. With the id on the row, a restart or a restored tab resumes it by
  * id, and two of them at once meet in spawnAgentInTask instead of putting two
  * agents on it. Never over an id already there: Ateam minted it, or a resume
- * picked it.
+ * picked it. Except in a pane whose agent quit (`stopped`, pty/agent-quit.ts):
+ * a Start there is an agent the user ran by hand (engine.ts,
+ * sessionStatusAfter), and the conversation is the one it reports. Kept on
+ * the old id, a restart would kill it and reopen the one that quit.
  */
 export function adoptReportedConversation(
 	db: Services["db"],
-	session: { id: string; agentId: string; agentSessionId: string | null },
+	session: { id: string; agentId: string; agentSessionId: string | null; status: AgentStatus },
 	reportedId: string | undefined,
+	eventType?: string,
 ): void {
-	if (!reportedId || session.agentSessionId) return;
+	if (!reportedId) return;
+	if (eventType === "Start" && !runsAgent(session)) {
+		if (reportedId !== session.agentSessionId)
+			repo.updateSession(db, session.id, { agentSessionId: reportedId, peerRouteId: randomUUID() });
+		return;
+	}
+	if (session.agentSessionId) return;
 	if (getAgent(session.agentId)?.sessionIdFlag) return;
 	repo.updateSession(db, session.id, { agentSessionId: reportedId });
 }
@@ -325,12 +337,13 @@ export function spawnAgentInTask(
 	services: Services,
 	notifyTaskUpdated: (taskId: string) => void,
 	input: SpawnAgentInput,
-): Promise<{ terminalId: string }> {
+	restoreRowId?: string,
+): Promise<{ terminalId: string; effort?: Effort | null }> {
 	// Tracked, so deleting the task waits for a launch already under way instead
 	// of racing it (see worktree-guard.ts).
 	const launch = () =>
 		services.worktreeGuard.launch(input.taskId, () =>
-			launchAgent(services, notifyTaskUpdated, input),
+			launchAgent(services, notifyTaskUpdated, input, restoreRowId),
 		);
 	// A fresh launch starts a conversation of its own: nothing to collide with.
 	if (!input.resume && !input.resumeSessionId) return launch();
@@ -354,7 +367,8 @@ async function launchAgent(
 	services: Services,
 	notifyTaskUpdated: (taskId: string) => void,
 	input: SpawnAgentInput,
-): Promise<{ terminalId: string }> {
+	restoreRowId?: string,
+): Promise<{ terminalId: string; effort?: Effort | null }> {
 	const task = repo.getTask(services.db, input.taskId);
 	if (!task) throw new Error(`Task not found: ${input.taskId}`);
 	const agent = getAgent(input.agentId);
@@ -420,6 +434,13 @@ async function launchAgent(
 	// worktree has no conversation yet, so a fresh launch is the honest answer.
 	let resumeSessionId = input.resumeSessionId;
 	let resumeNewest = Boolean(input.resume);
+	if (agent.id === "antigravity" && resumeNewest && !resumeSessionId) {
+		const prior = repo
+			.listSessionsByTask(services.db, task.id)
+			.find((s) => s.agentId === agent.id && s.agentSessionId);
+		resumeSessionId = prior?.agentSessionId ?? undefined;
+		resumeNewest = false;
+	}
 	const scopesResume = Boolean(agent.sessionListArgs) || agent.id === "codex";
 	if (resumeNewest && !resumeSessionId && scopesResume) {
 		const scan = services.latestSession
@@ -444,9 +465,35 @@ async function launchAgent(
 		const open = liveTabOn(services, task.id, resumeSessionId);
 		if (open) {
 			if (hasWork) throw new ResumeInFlightError(resumeSessionId);
+			if (restoreRowId) {
+				repo.updateSession(services.db, restoreRowId, { exitReason: "restored" });
+				notifyTaskUpdated(task.id);
+			}
 			return open;
 		}
 	}
+
+	// Resumes run in order. An earlier request may have consumed this tab even
+	// when its CLI could not identify a conversation to match with liveTabOn.
+	if (
+		restoreRowId &&
+		!repo.listRestorableSessions(services.db, task.id).some((s) => s.id === restoreRowId)
+	) {
+		throw new Error("That session is not restorable");
+	}
+
+	const requestedEffort =
+		!input.agentMode &&
+		!input.resume &&
+		!input.resumeSessionId &&
+		!input.standIn &&
+		isEffort(input.effort)
+			? input.effort
+			: undefined;
+	const capabilities = requestedEffort ? await readAgentEffort(agent.id, task.worktreePath) : null;
+	const effort = requestedEffort
+		? resolveEffort(requestedEffort, capabilities?.levels ?? [])
+		: undefined;
 
 	// A delete may have begun during the probes above; it is waiting on this
 	// launch, so stop before writing anything rather than start an agent it
@@ -454,6 +501,26 @@ async function launchAgent(
 	services.worktreeGuard.assertWritable(task.id);
 
 	const terminalId = randomUUID();
+	// Pin a new task before its first launch. An older task with existing tabs
+	// keeps its local profile across upgrades and resumes.
+	const browserHost =
+		repo.getTask(services.db, task.id)?.browserHost ??
+		(services.browserRoute &&
+		!repo.listSessionsByTask(services.db, task.id).some((s) => s.agentId !== "shell")
+			? services.browserRoute.defaultHost()
+			: null);
+	const token = peerToken(services.peerSecret, terminalId);
+	const relay = (service: "desktop" | "taskwindow") => ({
+		url: `http://127.0.0.1:${services.hookPort}/shared-browser/${terminalId}/${service}`,
+		token,
+	});
+	const desktop = browserHost
+		? services.browserRoute?.access(browserHost) === "computer"
+			? relay("desktop")
+			: undefined
+		: desktopMcpConfig(services.userDataDir);
+	const taskwindow = browserHost ? relay("taskwindow") : taskwindowMcpConfig(services.userDataDir);
+	if (browserHost && !task.browserHost) repo.updateTask(services.db, task.id, { browserHost });
 	// The conversation this tab holds. On a fresh launch we mint it — the
 	// terminal id doubles as the agent's session id, so the tab can be resumed
 	// by name later. A restore carries the id it was handed: the PTY is new, the
@@ -465,26 +532,7 @@ async function launchAgent(
 	// there would be a lie the restore then acts on.
 	const mintsId = Boolean(agent.sessionIdFlag) && !input.resume && !input.agentMode;
 	const agentSessionId = resumeSessionId ?? (mintsId ? terminalId : null);
-	const isResume = Boolean(input.resume || input.resumeSessionId);
-	repo.createSession(services.db, {
-		taskId: task.id,
-		agentId: agent.id,
-		terminalId,
-		agentSessionId,
-		cwd: task.worktreePath,
-		// A launch with something to do is work from the moment it spawns, which is
-		// what lets its box stay awake for it (isWorking). A resume, or a pane with
-		// nothing to do, sits idle at the prompt until someone types.
-		status: hasWork ? "running" : "idle",
-	});
-	// The tab this one is picking up is no longer waiting to be restored.
-	if (resumeSessionId) {
-		for (const prior of repo.listRestorableSessions(services.db, task.id)) {
-			if (prior.agentSessionId === resumeSessionId) {
-				repo.updateSession(services.db, prior.id, { exitReason: "restored" });
-			}
-		}
-	}
+	const isResume = Boolean(input.resume || input.resumeSessionId || input.standIn);
 
 	// Keep the prompt that started this task. It is the only full-sentence record
 	// of intent anywhere: `name` is a slug of its first six words, and the column
@@ -507,14 +555,11 @@ async function launchAgent(
 	// acting on it again, so that wait is over. A pending wait survives, and so
 	// does any wait across a resume: opening a stopped task auto-resumes it, and
 	// looking is not acting. See waits.ts.
-	const freshLaunch = !input.resume && !input.resumeSessionId && !input.agentMode;
+	const freshLaunch = !isResume && !input.agentMode;
 	if (freshLaunch && isFiredWait(task) && clearWaiting(services.db, task)) {
 		notifyTaskUpdated(task.id);
 	}
 
-	const token = peerToken(services.peerSecret, terminalId);
-	const desktop = desktopMcpConfig(services.userDataDir);
-	const taskwindow = taskwindowMcpConfig(services.userDataDir);
 	const env = buildAgentEnv({
 		desktop,
 		taskwindow,
@@ -524,6 +569,21 @@ async function launchAgent(
 		hooksDir: services.hooksDir,
 		token,
 	});
+	if (agent.id === "opencode" && process.env.OPENCODE_TUI_CONFIG && process.env.OPENCODE_CONFIG_DIR) {
+		try {
+			env.OPENCODE_TUI_CONFIG = await customOpenCodeTuiConfig(
+				services.hooksDir, resolve(task.worktreePath, process.env.OPENCODE_TUI_CONFIG),
+			);
+		} catch (error) {
+			console.warn("[ateam] Could not load the explicit OpenCode TUI configuration", error instanceof Error ? error.name : "");
+		}
+	}
+	if (agent.id === "antigravity") {
+		env.ATEAM_WORKTREE = task.worktreePath;
+		// The home agy will read: the one in the env it is launched with.
+		await ensureAntigravityPlugin(env.HOME || homedir());
+		await removeWorktreePlugin(task.worktreePath);
+	}
 	// Run the agent in a login shell, then drop to an interactive shell so
 	// the pane stays usable after the agent exits. Auto appends the agent's
 	// automatic-mode flag; resume relaunches its most recent conversation here.
@@ -541,6 +601,7 @@ async function launchAgent(
 		agentMode: input.agentMode,
 		cwd: task.worktreePath,
 		prompt,
+		effort,
 		sessionId: agentSessionId ?? undefined,
 		resumeSessionId,
 	});
@@ -584,6 +645,17 @@ async function launchAgent(
 	// AgentExit). Quoted: on macOS the script lives under "Application Support".
 	const notify = `'${services.notifyScriptPath.replace(/'/g, `'\\''`)}'`;
 	const command = `${agentCmd}; sh ${notify} AgentExit; exec ${shell} -l`;
+	repo.createSession(services.db, {
+		taskId: task.id,
+		agentId: agent.id,
+		terminalId,
+		agentSessionId,
+		cwd: task.worktreePath,
+		// A launch with something to do is work from the moment it spawns, which is
+		// what lets its box stay awake for it (isWorking). A resume, or a pane with
+		// nothing to do, sits idle at the prompt until someone types.
+		status: hasWork ? "running" : "idle",
+	});
 	// Watch for the board tools reaching it (board-connections.ts), from before
 	// the agent can possibly connect. Agent mode carries none by design.
 	if (!(agent.id === "claude" && input.agentMode)) {
@@ -596,6 +668,18 @@ async function launchAgent(
 		cwd: task.worktreePath,
 		env,
 	});
+
+	// Retire the source tabs only after setup and spawn, before announcing the replacement.
+	if (restoreRowId || resumeSessionId) {
+		for (const prior of repo.listRestorableSessions(services.db, task.id)) {
+			if (
+				prior.id === restoreRowId ||
+				(resumeSessionId && prior.agentSessionId === resumeSessionId)
+			) {
+				repo.updateSession(services.db, prior.id, { exitReason: "restored" });
+			}
+		}
+	}
 
 	// Arm before the first turn can possibly end. The entry is consumed by the
 	// turn-end hook, or dropped if the pane dies first.
@@ -621,5 +705,5 @@ async function launchAgent(
 		task.id,
 		{ files: input.files, resume: isResume },
 	);
-	return { terminalId };
+	return { terminalId, ...(requestedEffort ? { effort } : {}) };
 }

@@ -1,6 +1,6 @@
 {
   "name": "@ateam/desktop",
-  "version": "0.1.93",
+  "version": "0.1.103",
   "private": true,
   "main": "./out/main/bootstrap.js",
   "scripts": {
@@ -14,6 +14,7 @@
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json"
   },
   "dependencies": {
+    "@cubicle-hq/sdk": "./vendor/cubicle-hq-sdk-0.4.0.tgz",
     "better-sqlite3": "^11.8.1",
     "electron-updater": "^6.8.3",
     "node-pty": "^1.0.0",

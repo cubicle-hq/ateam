@@ -10,6 +10,10 @@ import {
 	boxTitle,
 	CONNECTION_LOST,
 	cantWakeReason,
+	connectionOf,
+	dialWakes,
+	droppedIdentities,
+	fleetHealth,
 	leadBoxOf,
 	leadFirst,
 	NEW_LINK,
@@ -262,5 +266,111 @@ describe("which box", () => {
 		expect(awayOf({ ...NEW_LINK, state: "down", error: "timed out" })).toBe("offline");
 		// Tried again: still away until the try says otherwise.
 		expect(awayOf({ ...NEW_LINK, state: "connecting", error: "timed out" })).toBe("offline");
+	});
+});
+
+test("a boxd box reached over SSH needs no boxd key to wake: connecting wakes it", () => {
+	const machine = { provider: { id: "boxd", box: { machine: "m" } } };
+	const tailnet = { host: "100.64.0.9", port: "8787", ...machine };
+	const ssh = {
+		host: "m.boxd.sh",
+		port: "12836",
+		ssh: { user: "boxd", identity: "id", auth: "password" as const },
+		...machine,
+	};
+	// Over the tailnet a dial leaves it asleep: the phone needs boxd's key.
+	expect(dialWakes(tailnet)).toBe(false);
+	expect(cantWakeReason(tailnet)).toContain("API key");
+	// Over boxd's SSH gateway the dial is the wake.
+	expect(dialWakes(ssh)).toBe(true);
+	expect(cantWakeReason(ssh)).toBeNull();
+	// Still shown asleep until tapped, and not once it said it's always on.
+	expect(shownAsleep(ssh, NEW_LINK)).toBe(true);
+	expect(dialWakes({ ...ssh, sleeps: false })).toBe(false);
+});
+
+test("SSH identities are separate from tailnet boxes and survive storage", () => {
+	const ws = { host: "Box", port: "22" };
+	const ssh = {
+		...ws,
+		ssh: {
+			user: "ateam",
+			identity: "device-key",
+			auth: "key" as const,
+			hostKey: "ssh-ed25519 AAAA",
+		},
+		createdServer: { provider: "hetzner" as const, id: "42" },
+	};
+	expect(boxKey(ssh)).not.toBe(boxKey(ws));
+	expect(boxKey({ ...ssh, ssh: { ...ssh.ssh, user: "root" } })).not.toBe(boxKey(ssh));
+	expect(parseBoxes(JSON.stringify([ssh]), null)[0]).toMatchObject(ssh);
+	for (const invalid of [null, {}, { ...ssh.ssh, auth: "unknown" }, { ...ssh.ssh, hostKey: 3 }]) {
+		expect(parseBoxes(JSON.stringify([{ ...ssh, ssh: invalid }]), null)).toEqual([]);
+	}
+});
+
+test("an SSH box's Keychain identity goes once no saved box uses it", () => {
+	const ssh = (host: string, identity: string) => ({
+		host,
+		port: "22",
+		ssh: { user: "ateam", identity, auth: "key" as const },
+	});
+	const tailnet = { host: "100.64.0.1", port: "8787" };
+	const a = ssh("a.example", "id-a");
+	const b = ssh("b.example", "id-b");
+	// Removed: its identity goes; the other box's stays, and a tailnet box has none.
+	expect(droppedIdentities([a, b, tailnet], [b, tailnet])).toEqual(["id-a"]);
+	// Moved to another address with the same key (an edit, or a created box's IP): kept.
+	expect(droppedIdentities([a], [{ ...a, host: "203.0.113.7" }])).toEqual([]);
+	// Edited onto a new key: the old one goes.
+	expect(droppedIdentities([a], [ssh("a.example", "id-new")])).toEqual(["id-a"]);
+	// Shared by two saved boxes: kept while either is left, and named once.
+	const twin = ssh("a2.example", "id-a");
+	expect(droppedIdentities([a, twin], [twin])).toEqual([]);
+	expect(droppedIdentities([a, twin], [])).toEqual(["id-a"]);
+	// Root becoming the ateam user keeps the identity (src/ssh.ts).
+	expect(droppedIdentities([{ ...a, ssh: { ...a.ssh, user: "root" } }], [a])).toEqual([]);
+});
+
+test("box settings say how this phone reaches each box", () => {
+	expect(
+		connectionOf({
+			host: "203.0.113.7",
+			port: "22",
+			ssh: { user: "ateam", identity: "k", auth: "key" },
+		}),
+	).toEqual({ label: "SSH", detail: "ateam@203.0.113.7:22 · key on this phone" });
+	expect(
+		connectionOf({
+			host: "vps.example",
+			port: "",
+			ssh: { user: "root", identity: "p", auth: "password" },
+		}).detail,
+	).toBe("root@vps.example:22 · password on this phone");
+	expect(connectionOf({ host: "100.64.0.1", port: "8787" })).toEqual({
+		label: "Tailscale",
+		detail: "100.64.0.1:8787 · needs Tailscale on this phone",
+	});
+});
+
+describe("fleetHealth", () => {
+	const live: BoxLink = { ...NEW_LINK, state: "live" };
+	const asleep: BoxLink = { ...NEW_LINK, state: "down", asleep: true, error: "timed out" };
+	const offline: BoxLink = { ...NEW_LINK, state: "down", error: "The connection dropped." };
+
+	test("up while every box that should answer does, sleeping ones aside", () => {
+		expect(fleetHealth([live])).toBe("up");
+		expect(fleetHealth([live, asleep, undefined])).toBe("up");
+	});
+
+	test("partial while one box is offline behind another that is up", () => {
+		expect(fleetHealth([offline, live])).toBe("partial");
+		// Still offline while it is being tried again.
+		expect(fleetHealth([{ ...offline, state: "connecting" }, live])).toBe("partial");
+	});
+
+	test("down when nothing is up", () => {
+		expect(fleetHealth([])).toBe("down");
+		expect(fleetHealth([offline, asleep])).toBe("down");
 	});
 });

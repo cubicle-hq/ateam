@@ -12,8 +12,9 @@
     },
     "apps/desktop": {
       "name": "@ateam/desktop",
-      "version": "0.1.93",
+      "version": "0.1.103",
       "dependencies": {
+        "@cubicle-hq/sdk": "./vendor/cubicle-hq-sdk-0.4.0.tgz",
         "better-sqlite3": "^11.8.1",
         "electron-updater": "^6.8.3",
         "node-pty": "^1.0.0",
@@ -125,6 +126,7 @@
         "@xterm/headless": "^5.5.0",
         "better-sqlite3": "^11.8.1",
         "croner": "^10.0.1",
+        "json5": "^2.2.3",
         "node-pty": "^1.0.0",
         "ws": "^8.21.0",
       },
@@ -212,6 +214,8 @@
     "@biomejs/cli-win32-arm64": ["@biomejs/cli-win32-arm64@2.4.2", "", { "os": "win32", "cpu": "arm64" }, "sha512-k2uqwLYrNNxnaoiW3RJxoMGnbKda8FuCmtYG3cOtVljs3CzWxaTR+AoXwKGHscC9thax9R4kOrtWqWN0+KdPTw=="],
 
     "@biomejs/cli-win32-x64": ["@biomejs/cli-win32-x64@2.4.2", "", { "os": "win32", "cpu": "x64" }, "sha512-9ma7C4g8Sq3cBlRJD2yrsHXB1mnnEBdpy7PhvFrylQWQb4PoyCmPucdX7frvsSBQuFtIiKCrolPl/8tCZrKvgQ=="],
+
+    "@cubicle-hq/sdk": ["@cubicle-hq/sdk@./vendor/cubicle-hq-sdk-0.4.0.tgz", {}, "sha512-m+NgzrWrJCMf3TXqcBtajr12bhjjmKu/RgYAusWCbWagWE7CtneC6YMiVp59yBucfQx06Met9HK5fsE9Mv5ctA=="],
 
     "@develar/schema-utils": ["@develar/schema-utils@2.6.5", "", { "dependencies": { "ajv": "^6.12.0", "ajv-keywords": "^3.4.1" } }, "sha512-0cp4PsWQ/9avqTVMCtZ+GirikIA36ikvjtHweU4/j8yLtgObI0+JUPhYFScgwlteveGB1rt3Cm8UhN04XayDig=="],
 

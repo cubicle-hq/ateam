@@ -7,8 +7,8 @@
 // Each agent's discovery rule is replicated from its own source at the versions
 // this was written against (Claude Code 2.1.316 docs, codex rust-v0.165.0
 // `ext/skills/src/host_roots.rs` + `loader/`, opencode v1.18.34
-// `src/skill/index.ts`). Claude Code has no command that lists skills, so a
-// replica is the only route there; doing the same for all three keeps one code
+// `src/skill/index.ts`, Antigravity CLI 1.5.20's slash menu). Claude Code
+// has no command that lists skills; doing discovery on disk keeps one code
 // path with one table to update when an agent moves a folder.
 //
 // Linking (`linkSkill`) writes one symlink per agent folder. A symlink rather
@@ -27,7 +27,7 @@ import {
 	symlink,
 } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { SkillDTO, SkillLinkResult, SkillScope } from "@ateam/protocol";
 
 /** Where to look. `cwd` is the session's directory, `root` its worktree root. */
@@ -46,6 +46,7 @@ interface Frontmatter {
 	name?: string;
 	description?: string;
 	userInvocable?: boolean;
+	slashDisabled?: boolean;
 	/** Whether the file opened with a `---` block at all (Codex requires one). */
 	present: boolean;
 	/** First non-empty body line: Claude's description for a file without one. */
@@ -85,6 +86,8 @@ export function parseFrontmatter(text: string): Frontmatter {
 					}
 				} else if (/^'.*'$/.test(value)) {
 					value = value.slice(1, -1).replace(/''/g, "'");
+				} else if (!value.startsWith('"') && !value.startsWith("'")) {
+					value = value.replace(/[ \t]+#.*$/, "");
 				}
 				fields[key] = value;
 			}
@@ -103,6 +106,7 @@ export function parseFrontmatter(text: string): Frontmatter {
 	if (fields.name) out.name = fields.name;
 	if (fields.description) out.description = fields.description;
 	if (fields["user-invocable"] === "false") out.userInvocable = false;
+	if (fields["disable-slash-command"] === "true") out.slashDisabled = true;
 	return out;
 }
 
@@ -211,34 +215,33 @@ interface Found {
 	description: string;
 	scope: SkillScope;
 	path: string;
+	slashDisabled?: boolean;
 }
 
 /** Read one SKILL.md into a candidate, applying the agent's validity rule. */
 async function candidate(
 	file: string,
 	scope: SkillScope,
-	rule: "claude" | "codex" | "opencode",
+	rule: "claude" | "codex" | "opencode" | "antigravity",
 	prefix = "",
+	readPath = file,
 ): Promise<Found | null> {
-	const text = await readText(file);
+	const text = await readText(readPath);
 	if (text === null) return null;
 	const fm = parseFrontmatter(text);
 	if (rule === "codex" && (!fm.present || !fm.description)) return null;
 	if (rule === "opencode" && !fm.name) return null;
 	if (rule === "claude" && fm.userInvocable === false) return null;
+	if (rule === "antigravity" && !fm.present) return null;
 	const dirName = basename(dirname(file));
-	const name =
-		rule === "claude"
-			? fm.name || dirName
-			: rule === "codex"
-				? fm.name || dirName
-				: (fm.name as string);
+	const name = fm.name || dirName;
 	if (!/^[\w.:-]+$/.test(name)) return null;
 	return {
 		name: prefix + name,
 		description: fm.description ?? (rule === "claude" ? fm.firstLine : ""),
 		scope,
 		path: file,
+		slashDisabled: rule === "antigravity" && fm.slashDisabled,
 	};
 }
 
@@ -431,6 +434,227 @@ async function opencodeSkills(
 	return out;
 }
 
+/** agy extracts skills for several products together. Only these bundled skills
+ * have entries in the CLI 1.5.20 prompt's slash menu. */
+const agyBuiltinCommands = new Set([
+	"agy-customizations",
+	"antigravity-guide",
+	"run-workflow",
+	"swarm",
+]);
+
+async function readConfig<T>(file: string): Promise<T | null> {
+	try {
+		if (!(await stat(file)).isFile()) return null;
+		const config = JSON.parse(await readFile(file, "utf8"));
+		return config && typeof config === "object" && !Array.isArray(config) ? config : null;
+	} catch {
+		return null;
+	}
+}
+
+type DiscoveryEntry = { path: string; include_only?: string[]; exclude?: string[] };
+type DiscoveryManifest = {
+	entries?: DiscoveryEntry[];
+	inherits?: DiscoveryEntry[];
+	exclude?: string[];
+};
+type DiscoveryDirs = { dirs: Map<string, Set<string>>; excluded: string[] };
+const agyPluginManifests = [
+	"plugin.json",
+	".antigravity-plugin/plugin.json",
+	".gemini-plugin/plugin.json",
+];
+
+async function agyCanonicalPath(path: string, workspace?: string): Promise<string | null> {
+	const target = await realpath(path).catch(() => null);
+	if (!target || !workspace) return target;
+	const root = await realpath(workspace).catch(() => null);
+	if (!root) return null;
+	const rel = relative(root, target);
+	return rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel) ? target : null;
+}
+
+/** Resolve the skill and plugin directories an Antigravity discovery manifest names. */
+async function agyDeclaredDirs(
+	file: string,
+	base: string,
+	workspace?: string,
+	seen = new Map<string, DiscoveryDirs>(),
+): Promise<DiscoveryDirs> {
+	const canonical = await agyCanonicalPath(file, workspace);
+	if (!canonical) return { dirs: new Map(), excluded: [] };
+	const cached = seen.get(canonical);
+	if (cached) return cached;
+	// Break inheritance cycles and evaluate a shared manifest only once per walk.
+	seen.set(canonical, { dirs: new Map(), excluded: [] });
+	const manifest = (await readConfig<DiscoveryManifest>(canonical)) ?? {};
+	const excluded = Array.isArray(manifest.exclude) ? manifest.exclude : [];
+	// Inherited selectors can use a collection-relative name like "db/review".
+	const dirs = new Map<string, Set<string>>();
+	const add = (entry: DiscoveryEntry, dir: string, name: string) => {
+		const keys = [basename(dir), name];
+		if (Array.isArray(entry.include_only) && !keys.some((k) => entry.include_only?.includes(k)))
+			return;
+		if (
+			keys.some(
+				(k) => (Array.isArray(entry.exclude) && entry.exclude.includes(k)) || excluded.includes(k),
+			)
+		)
+			return;
+		const names = dirs.get(dir) ?? new Set<string>();
+		names.add(name);
+		dirs.set(dir, names);
+	};
+	const resolveEntry = async (path: string) => {
+		const local = resolve(base, path);
+		if (!workspace) return local;
+		const dir = existsSync(local) ? local : resolve(workspace, path);
+		// The declared path supplies the item's name even when its target has a different one.
+		return (await agyCanonicalPath(dir, workspace)) ? dir : null;
+	};
+	for (const entry of Array.isArray(manifest.entries) ? manifest.entries : []) {
+		if (typeof entry?.path !== "string" || !entry.path) continue;
+		const path = await resolveEntry(entry.path);
+		if (!path) continue;
+		// A manifest may name one item or a collection of immediate children.
+		const dir = basename(path) === "SKILL.md" ? dirname(path) : path;
+		if (
+			existsSync(join(dir, "SKILL.md")) ||
+			agyPluginManifests.some((f) => existsSync(join(dir, f)))
+		) {
+			add(entry, dir, basename(dir));
+			continue;
+		}
+		const names = Array.isArray(entry.include_only) ? entry.include_only : await entries(dir);
+		for (const name of names) {
+			if (typeof name !== "string") continue;
+			const child = resolve(dir, name);
+			if (!child.startsWith(dir + sep)) continue;
+			add(entry, child, name);
+		}
+	}
+	for (const entry of Array.isArray(manifest.inherits) ? manifest.inherits : []) {
+		if (typeof entry?.path !== "string" || !entry.path) continue;
+		const path = await resolveEntry(entry.path);
+		if (!path) continue;
+		const inherited = await agyDeclaredDirs(path, base, workspace, seen);
+		for (const [dir, names] of inherited.dirs) for (const name of names) add(entry, dir, name);
+	}
+	const result = { dirs, excluded };
+	seen.set(canonical, result);
+	return result;
+}
+
+async function agyDirs(dir: string, kind: "skills" | "plugins", base: string, workspace?: string) {
+	const defaults = await agyCanonicalPath(join(dir, kind), workspace);
+	const declared = await agyDeclaredDirs(join(dir, `${kind}.json`), base, workspace);
+	return {
+		dirs: [
+			...(defaults ? (await entries(defaults)).sort().map((name) => join(defaults, name)) : []),
+			...declared.dirs.keys(),
+		],
+		excluded: declared.excluded,
+	};
+}
+
+async function antigravitySkills(
+	ctx: Required<Omit<SkillContext, "now" | "sessionId">>,
+): Promise<Found[]> {
+	const { home, cwd, root, env } = ctx;
+	const gemini = join(home, ".gemini");
+	const cli = join(gemini, "antigravity-cli");
+	const config = join(gemini, "config");
+	const settings = await readConfig<{ plugins: Record<string, { enabled?: boolean }> }>(
+		join(config, "config.json"),
+	);
+	const priority: Found[] = [];
+	const regular: Found[] = [];
+	const add = async (
+		out: Found[],
+		file: string,
+		scope: SkillScope,
+		prefix = "",
+		workspace?: string,
+	) => {
+		const target = await agyCanonicalPath(file, workspace);
+		if (!target || !(await stat(target).catch(() => null))?.isFile()) return;
+		const f = await candidate(file, scope, "antigravity", prefix, target);
+		if (f && (scope !== "system" || agyBuiltinCommands.has(f.name))) out.push(f);
+	};
+	// The CLI-specific personal folders win even over workspace overrides.
+	for (const dir of [cli, gemini])
+		for (const file of await oneLevel(join(dir, "skills"))) await add(priority, file, "personal");
+
+	const repoConfigFile = await agyCanonicalPath(join(root, ".gemini", "config.json"), root);
+	const repoConfig = repoConfigFile
+		? await readConfig<{ personal_customization_dir?: string }>(repoConfigFile)
+		: null;
+	const personal = repoConfig?.personal_customization_dir;
+	const projectDirs = upToRoot(cwd, root).map((dir) => ({ dir, base: dir }));
+	if (typeof personal === "string" && personal) {
+		const user = env.USER || env.USERNAME || basename(home);
+		const dir = resolve(root, personal.replaceAll("{user}", user));
+		if (dir.startsWith(root + sep)) projectDirs.unshift({ dir, base: root });
+	}
+	const roots = projectDirs.flatMap(({ dir, base }) =>
+		[".agent", ".agents", "_agent", "_agents"].map((sub) => ({
+			dir: join(dir, sub),
+			base,
+			scope: "project" as SkillScope,
+		})),
+	);
+	roots.push({ dir: config, base: config, scope: "personal" });
+	const skillExcludes = new Set<string>();
+	const pluginExcludes = new Set<string>();
+	const plugins: { path: string; workspace?: string }[] = [];
+	for (const { dir, base, scope } of roots) {
+		const workspace = scope === "project" ? root : undefined;
+		const declared = await agyDirs(dir, "skills", base, workspace);
+		for (const name of declared.excluded) skillExcludes.add(name);
+		for (const path of declared.dirs)
+			await add(regular, join(path, "SKILL.md"), scope, "", workspace);
+		const declaredPlugins = await agyDirs(dir, "plugins", base, workspace);
+		for (const name of declaredPlugins.excluded) pluginExcludes.add(name);
+		for (const path of declaredPlugins.dirs) plugins.push({ path, workspace });
+	}
+	for (const file of await oneLevel(join(home, ".agents", "skills")))
+		await add(regular, file, "personal");
+	for (const file of await oneLevel(join(cli, "builtin", "skills")))
+		await add(regular, file, "system");
+	for (const base of [cli, gemini, join(cli, "builtin")]) {
+		const dir = join(base, "plugins");
+		for (const name of await entries(dir)) plugins.push({ path: join(dir, name) });
+	}
+	const seenPlugins = new Set<string>();
+	const pluginSkills: Found[] = [];
+	for (const { path, workspace } of plugins) {
+		const name = basename(path);
+		if (!/^[\w.-]+$/.test(name) || seenPlugins.has(name) || pluginExcludes.has(name)) continue;
+		const pluginDir = await agyCanonicalPath(path, workspace);
+		if (!pluginDir) continue;
+		const manifest = agyPluginManifests
+			.map((file) => join(pluginDir, file))
+			.find((file) => existsSync(file));
+		if (!manifest) continue;
+		const target = await agyCanonicalPath(manifest, workspace);
+		if (!target) continue;
+		const plugin = await readConfig<{ disabled: boolean }>(target);
+		if (!plugin) continue;
+		seenPlugins.add(name);
+		if (!(settings?.plugins?.[name]?.enabled ?? !plugin.disabled)) continue;
+		const declared = await agyDirs(pluginDir, "skills", pluginDir, pluginDir);
+		for (const dir of declared.dirs)
+			if (!declared.excluded.includes(basename(dir)))
+				await add(pluginSkills, join(dir, "SKILL.md"), "plugin", `${name}:`, pluginDir);
+	}
+	return [
+		...priority,
+		...regular.filter((f) => !skillExcludes.has(basename(dirname(f.path)))),
+		...pluginSkills,
+	];
+}
+
 // ---- usage: what the user actually types, from the agent's own prompt history ----
 
 const USAGE_DAYS = 30;
@@ -468,8 +692,13 @@ export async function typedCommands(
 		}
 	};
 	const slash = /^\/([\w.:-]+)/;
-	if (agentId === "claude") {
-		await each(join(home, ".claude", "history.jsonl"), (e) => {
+	if (agentId === "claude" || agentId === "antigravity") {
+		// agy's history has Claude's shape: { display, timestamp (ms), ... }.
+		const file =
+			agentId === "claude"
+				? join(home, ".claude", "history.jsonl")
+				: join(home, ".gemini", "antigravity-cli", "history.jsonl");
+		await each(file, (e) => {
 			if (typeof e.timestamp !== "number" || e.timestamp < cutoff) return;
 			const m = slash.exec(String(e.display ?? "").trim());
 			if (m) bump(m[1] as string);
@@ -492,49 +721,59 @@ export async function typedCommands(
 
 // ---- this session: what was sent in the terminal's own conversation ----
 
-/** Transcript path per agent conversation id, found once: it never moves. */
-const transcriptPaths = new Map<string, string>();
+const claudeTranscriptPaths = new Map<string, string>();
+const codexRolloutName = /^rollout-\d{4}-\d\d-\d\dT\d\d-\d\d-\d\d-([^_]+)(?:_([^_]+))?\.jsonl$/;
 
-/**
- * Where the agent writes this conversation: Claude Code at
- * ~/.claude/projects/<dir>/<id>.jsonl (the dir is found by looking, not by
- * re-deriving Claude's undocumented cwd slug), Codex at
- * sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl, newest days first. OpenCode
- * keeps its sessions in SQLite under an id Ateam is never told, so none.
- */
-async function findTranscript(
+async function findTranscripts(
 	agentId: string,
 	sessionId: string,
 	home: string,
 	env: NodeJS.ProcessEnv,
-): Promise<string | null> {
-	const key = `${agentId}:${sessionId}`;
-	const known = transcriptPaths.get(key);
-	if (known && existsSync(known)) return known;
-	let found: string | null = null;
+): Promise<string[]> {
 	if (agentId === "claude") {
 		const root = join(home, ".claude", "projects");
+		const key = join(root, sessionId);
+		const known = claudeTranscriptPaths.get(key);
+		if (known && existsSync(known)) return [known];
 		for (const dir of await entries(root)) {
 			const p = join(root, dir, `${sessionId}.jsonl`);
 			if (existsSync(p)) {
-				found = p;
-				break;
+				claudeTranscriptPaths.set(key, p);
+				return [p];
 			}
 		}
-	} else if (agentId === "codex") {
-		const root = join(env.CODEX_HOME || join(home, ".codex"), "sessions");
-		const desc = async (d: string) => (await entries(d)).sort().reverse();
-		search: for (const y of await desc(root))
-			for (const m of await desc(join(root, y)))
-				for (const d of await desc(join(root, y, m)))
-					for (const f of await entries(join(root, y, m, d)))
-						if (f.endsWith(`-${sessionId}.jsonl`)) {
-							found = join(root, y, m, d, f);
-							break search;
-						}
 	}
-	if (found) transcriptPaths.set(key, found);
-	return found;
+	if (agentId === "antigravity") {
+		// The id agy's hooks report; its conversation log sits under brain/<id>.
+		if (!/^[0-9a-f-]{36}$/i.test(sessionId)) return [];
+		const brain = join(home, ".gemini", "antigravity-cli", "brain");
+		const p = join(brain, sessionId, ".system_generated", "logs", "transcript.jsonl");
+		return existsSync(p) ? [p] : [];
+	}
+	if (agentId !== "codex") return [];
+
+	// Codex can continue a conversation in rollout-<time>-<id>_<part>.jsonl.
+	// Recheck the names on refresh: another part can appear while the toolbar
+	// is open. Once the original's day is covered there are no earlier parts.
+	const root = join(env.CODEX_HOME || join(home, ".codex"), "sessions");
+	const desc = async (d: string) => (await entries(d)).sort().reverse();
+	const paths: string[] = [];
+	for (const y of await desc(root)) {
+		for (const m of await desc(join(root, y))) {
+			for (const d of await desc(join(root, y, m))) {
+				const day = join(root, y, m, d);
+				let foundOriginal = false;
+				for (const file of await entries(day)) {
+					const match = codexRolloutName.exec(file);
+					if (match?.[1] !== sessionId) continue;
+					paths.push(join(day, file));
+					if (!match[2]) foundOriginal = true;
+				}
+				if (foundOriginal) return paths;
+			}
+		}
+	}
+	return paths;
 }
 
 /** Commands counted so far per transcript, and how far it has been read. */
@@ -549,9 +788,23 @@ const sessionTallies = new Map<
  * `<command-name>/name</command-name>`; Codex keeps the typed text, `$name`
  * mentions and all, as a user message after the instructions it injects
  * itself (AGENTS.md, environment context, skill bodies, all opening with `<`
- * or a heading), which are skipped.
+ * or a heading), which are skipped. Antigravity logs each prompt as a
+ * USER_INPUT step, `<USER_REQUEST>\n/name args\n</USER_REQUEST>` followed by
+ * its own metadata; a long one is cut at the end, never the start.
  */
 function commandsInLine(agentId: string, line: string): string[] {
+	if (agentId === "antigravity") {
+		if (!line.includes('"type":"USER_INPUT"')) return [];
+		try {
+			const e = JSON.parse(line) as { type?: string; content?: unknown };
+			if (e.type !== "USER_INPUT" || typeof e.content !== "string") return [];
+			// A pasted path (/tmp/shot.png) is not a command.
+			const m = /^(?:<USER_REQUEST>\n)?\s*\/([\w.:-]+)(?=\s|$)/.exec(e.content);
+			return m ? [m[1] as string] : [];
+		} catch {
+			return [];
+		}
+	}
 	if (agentId === "claude") {
 		if (!line.includes("<command-name>") || !line.includes('"type":"user"')) return [];
 		try {
@@ -596,37 +849,55 @@ export async function sessionCommands(
 	sessionId: string,
 	opts: { home?: string; env?: NodeJS.ProcessEnv } = {},
 ): Promise<Map<string, number>> {
-	const path = await findTranscript(
+	const paths = await findTranscripts(
 		agentId,
 		sessionId,
 		opts.home ?? homedir(),
 		opts.env ?? process.env,
 	);
-	if (!path) return new Map();
-	const size = (await stat(path).catch(() => null))?.size ?? 0;
-	let t = sessionTallies.get(path);
-	if (!t || size < t.size) t = { size: 0, rest: "", counts: new Map() };
-	if (size > t.size) {
-		const fh = await open(path, "r");
-		try {
-			const buf = Buffer.alloc(size - t.size);
-			await fh.read(buf, 0, buf.length, t.size);
-			const lines = (t.rest + buf.toString("utf8")).split("\n");
-			t.rest = lines.pop() ?? "";
-			for (const line of lines) {
-				for (const name of commandsInLine(agentId, line))
-					t.counts.set(name, (t.counts.get(name) ?? 0) + 1);
-			}
-			t.size = size;
-		} finally {
-			await fh.close();
-		}
+	const counts = new Map<string, number>();
+	for (const path of paths) {
+		const tally = await transcriptCommands(agentId, path);
+		for (const [name, n] of tally) counts.set(name, (counts.get(name) ?? 0) + n);
 	}
-	sessionTallies.set(path, t);
-	return t.counts;
+	return counts;
 }
 
-const PREFIX: Record<string, string> = { claude: "/", codex: "$", opencode: "/" };
+async function transcriptCommands(agentId: string, path: string): Promise<Map<string, number>> {
+	const size = (await stat(path).catch(() => null))?.size ?? 0;
+	if (!size) {
+		sessionTallies.delete(path);
+		return new Map();
+	}
+	const cached = sessionTallies.get(path);
+	if (cached?.size === size) return cached.counts;
+	const previous = cached && cached.size < size ? cached : undefined;
+	const offset = previous?.size ?? 0;
+	// Menu and toolbar refreshes can overlap. Each builds its own snapshot.
+	const counts = new Map(previous?.counts);
+	const fh = await open(path, "r");
+	try {
+		const buf = Buffer.alloc(size - offset);
+		const { bytesRead } = await fh.read(buf, 0, buf.length, offset);
+		const lines = ((previous?.rest ?? "") + buf.toString("utf8", 0, bytesRead)).split("\n");
+		const rest = lines.pop() ?? "";
+		for (const line of lines) {
+			for (const name of commandsInLine(agentId, line))
+				counts.set(name, (counts.get(name) ?? 0) + 1);
+		}
+		sessionTallies.set(path, { size: offset + bytesRead, rest, counts });
+	} finally {
+		await fh.close();
+	}
+	return counts;
+}
+
+const discovery = new Map([
+	["claude", claudeSkills],
+	["codex", codexSkills],
+	["opencode", opencodeSkills],
+	["antigravity", antigravitySkills],
+]);
 
 /**
  * The skills the given agent would offer in a session at `ctx.cwd`, one entry
@@ -634,20 +905,16 @@ const PREFIX: Record<string, string> = { claude: "/", codex: "$", opencode: "/" 
  * name. Unknown agents and shells have none.
  */
 export async function listSkills(agentId: string, ctx: SkillContext): Promise<SkillDTO[]> {
-	const prefix = PREFIX[agentId];
-	if (!prefix) return [];
+	const discover = discovery.get(agentId);
+	if (!discover) return [];
 	const full = {
 		cwd: ctx.cwd,
 		root: ctx.root,
 		home: ctx.home ?? homedir(),
 		env: ctx.env ?? process.env,
 	};
-	const found =
-		agentId === "claude"
-			? await claudeSkills(full)
-			: agentId === "codex"
-				? await codexSkills(full)
-				: await opencodeSkills(full);
+	const found = await discover(full);
+	const prefix = agentId === "codex" ? "$" : "/";
 	const byName = new Map<string, Found>();
 	for (const f of found) if (!byName.has(f.name)) byName.set(f.name, f);
 
@@ -668,21 +935,23 @@ export async function listSkills(agentId: string, ctx: SkillContext): Promise<Sk
 			name !== short && !byName.has(short) && bare.get(short) === 1 ? (counts.get(short) ?? 0) : 0;
 		return (counts.get(name) ?? 0) + viaBare;
 	};
-	const skills: SkillDTO[] = [...byName.values()].map((f) => ({
-		name: f.name,
-		command: `${prefix}${f.name}`,
-		description: f.description.length > 300 ? `${f.description.slice(0, 297)}…` : f.description,
-		scope: f.scope,
-		path: f.path,
-		uses: countOf(typed, f.name),
-		sessionUses: countOf(sent, f.name),
-	}));
+	const skills: SkillDTO[] = [...byName.values()]
+		.filter((f) => !f.slashDisabled)
+		.map((f) => ({
+			name: f.name,
+			command: `${prefix}${f.name}`,
+			description: f.description.length > 300 ? `${f.description.slice(0, 297)}…` : f.description,
+			scope: f.scope,
+			path: f.path,
+			uses: countOf(typed, f.name),
+			sessionUses: countOf(sent, f.name),
+		}));
 	return skills.sort((a, b) => b.uses - a.uses || a.name.localeCompare(b.name));
 }
 
 // ---- linking a skill into the agents' folders ----
 
-/** Claude reads ~/.claude/skills; Codex, OpenCode and Cursor read ~/.agents/skills. */
+/** Claude reads ~/.claude/skills; Antigravity, Codex, OpenCode and Cursor read ~/.agents/skills. */
 const LINK_DIRS = [
 	[".claude", "skills"],
 	[".agents", "skills"],

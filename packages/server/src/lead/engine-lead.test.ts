@@ -13,6 +13,7 @@ import {
 	LEAD_CH,
 	LEAD_EVENT,
 	type LeadFile,
+	type LeadRole,
 	type LeadSnapshot,
 	type ServerFrame,
 } from "@ateam/protocol";
@@ -91,11 +92,12 @@ function connect(ext: ReturnType<typeof engineLead>) {
 	return { call, sent, events };
 }
 
-function setup(idleStopMs?: number) {
+function setup(idleStopMs?: number, role?: () => Promise<LeadRole | null>) {
 	const dir = join(mkdtempSync(join(tmpdir(), "box-lead-")), "lead");
 	const procs: FakeClaude[] = [];
 	const ext = engineLead({
 		...fakeEngine(),
+		role,
 		dir,
 		...(idleStopMs ? { idleStopMs } : {}),
 		spawnClaude: (args) => {
@@ -108,6 +110,30 @@ function setup(idleStopMs?: number) {
 }
 
 describe("a box's own Lead over the engine's RPC", () => {
+	it("admits new turns only while this machine holds the shared Lead role", async () => {
+		const pair = { id: "pair", mac: true, main: "Laptop", fallback: "Box" };
+		let active: LeadRole["active"] = "main";
+		const { ext, procs } = setup(undefined, async () => ({ pair, self: "Box", active }));
+		const phone = connect(ext);
+		try {
+			await expect(phone.call(LEAD_CH.send, "too early")).rejects.toThrow("Laptop");
+			active = "fallback";
+			await phone.call(LEAD_CH.send, "fallback turn");
+			active = null;
+			await expect(phone.call(LEAD_CH.send, "unknown")).rejects.toThrow("unknown");
+			await expect(phone.call(LEAD_CH.reply, "task", "late reply")).rejects.toThrow("unknown");
+			await expect(phone.call(LEAD_CH.reset)).rejects.toThrow("unknown");
+			active = "main";
+			await expect(phone.call(LEAD_CH.send, "too late")).rejects.toThrow("Laptop");
+			const snap = (await phone.call(LEAD_CH.snapshot)) as LeadSnapshot;
+			expect(snap.items.filter((i) => i.kind === "user").map((i) => i.text)).toEqual([
+				"fallback turn",
+			]);
+			expect(procs).toHaveLength(1);
+		} finally {
+			ext.dispose();
+		}
+	});
 	it("costs nothing until called, then pushes its events to that connection only", async () => {
 		const { dir, procs, ext } = setup();
 		expect(existsSync(dir)).toBe(false);
@@ -129,7 +155,7 @@ describe("a box's own Lead over the engine's RPC", () => {
 		// The box's words, not the Mac's: the user may be on either.
 		const prompt = p.args[p.args.indexOf("--append-system-prompt") + 1] ?? "";
 		expect(prompt).toContain("on their phone or on their Mac");
-		expect(prompt).toContain("this box's tasks only");
+		expect(prompt).toContain("You see this box's tasks, and those on the machines");
 		expect(prompt).not.toContain("Mac or on");
 		p.say(
 			{ type: "system", subtype: "init", session_id: "s1" },
@@ -383,18 +409,116 @@ describe("the box's words", () => {
 	});
 });
 
-
 it("shares machine Chat settings between desktop and legacy phone Auto calls", async () => {
- const dir = join(mkdtempSync(join(tmpdir(), "box-chat-prefs-")), "lead");
- const preferences = chatPreferences(dir, join(dir, "../settings.json"), async () => true);
- const ext = engineLead({ ...fakeEngine(), dir, preferences, spawnClaude: args => new FakeClaude(args) as unknown as ChildProcess });
- const desktop = connect(ext), phone = connect(ext);
- try {
-  await desktop.call(LEAD_CH.updateSettings, { agent: "codex", auto: true });
-  expect(await phone.call(LEAD_CH.snapshot)).toMatchObject({ auto: true, items: [] });
-  expect(existsSync(dir)).toBe(false);
-  await phone.call(LEAD_CH.setAuto, false);
-  expect(await desktop.call(LEAD_CH.settings)).toMatchObject({ settings: { agent: "codex", auto: false } });
-  await expect(phone.call(LEAD_CH.updateSettings, { auto: "yes" })).rejects.toThrow("Auto");
- } finally { ext.dispose(); }
+	const dir = join(mkdtempSync(join(tmpdir(), "box-chat-prefs-")), "lead");
+	const preferences = chatPreferences(dir, join(dir, "../settings.json"), async () => true);
+	const ext = engineLead({
+		...fakeEngine(),
+		dir,
+		preferences,
+		spawnClaude: (args) => new FakeClaude(args) as unknown as ChildProcess,
+	});
+	const desktop = connect(ext),
+		phone = connect(ext);
+	try {
+		await desktop.call(LEAD_CH.updateSettings, { agent: "codex", auto: true });
+		expect(await phone.call(LEAD_CH.snapshot)).toMatchObject({ auto: true, items: [] });
+		expect(existsSync(dir)).toBe(false);
+		await phone.call(LEAD_CH.setAuto, false);
+		expect(await desktop.call(LEAD_CH.settings)).toMatchObject({
+			settings: { agent: "codex", auto: false },
+		});
+		await expect(phone.call(LEAD_CH.updateSettings, { auto: "yes" })).rejects.toThrow("Auto");
+	} finally {
+		ext.dispose();
+	}
+});
+
+it("ignores a late relayed callActive heartbeat after a direct release of the same lease", async () => {
+	const dir = join(mkdtempSync(join(tmpdir(), "box-lead-call-")), "lead");
+	const task = {
+		id: "t1",
+		projectId: "p1",
+		name: "fix login",
+		branch: "fix-login",
+		column: "review",
+		agentId: "claude",
+		agentStatus: "idle",
+		agentIds: ["claude"],
+		description: null,
+		waitingReason: null,
+	};
+	const sentToTasks: unknown[] = [];
+	const ext = engineLead({
+		engine: fakeEngine().engine,
+		dispatcher: {
+			methods: [CH.projectsList, CH.tasksList, CH.tasksGet, CH.peersSendFromLead],
+			handle: async (method: string, args: unknown[]) => {
+				if (method === CH.projectsList)
+					return [
+						{ id: "p1", name: "web", repoPath: "/r/web", githubOwner: "o", githubName: "web" },
+					];
+				if (method === CH.tasksList) return [task];
+				if (method === CH.tasksGet) return task;
+				if (method === CH.peersSendFromLead) {
+					sentToTasks.push(args);
+					return { ok: true, reason: "sent" };
+				}
+				throw new Error(`Unknown method: ${method}`);
+			},
+			release: () => {},
+		} as unknown as Dispatcher,
+		dir,
+		spawnClaude: (args) => new FakeClaude(args) as unknown as ChildProcess,
+	});
+	const direct = connect(ext);
+	try {
+		await direct.call(LEAD_CH.send, "boot");
+		const mcp = JSON.parse(readFileSync(join(dir, "mcp.json"), "utf8")).mcpServers.ateam_lead;
+		const callTool = async (message: string) =>
+			(
+				await fetch(mcp.url, {
+					method: "POST",
+					headers: {
+						"content-type": "application/json",
+						accept: "application/json, text/event-stream",
+						authorization: mcp.headers.Authorization,
+					},
+					body: JSON.stringify({
+						jsonrpc: "2.0",
+						id: 1,
+						method: "tools/call",
+						params: { name: "send_message", arguments: { task: "t1", message } },
+					}),
+				})
+			).text();
+
+		// Start a call on lease-1 through the relay ingress: call hold is active.
+		await ext.handle(LEAD_CH.callActive, [true, "lease-1"], "relay:phone");
+		expect(await callTool("held while active")).toContain("Held for the user's OK");
+		expect(sentToTasks).toHaveLength(0);
+
+		// Phone switches to direct and hangs up while an older relayed heartbeat is still in flight.
+		await direct.call(LEAD_CH.callActive, false, "lease-1");
+		await ext.handle(LEAD_CH.callActive, [true, "lease-1"], "relay:phone");
+
+		// Late relayed heartbeat must not reinstate the hold: send_message goes straight through.
+		expect(await callTool("sent after hangup")).not.toContain("Held for the user's OK");
+		expect(sentToTasks).toHaveLength(1);
+
+		// A fresh call lease still activates the call hold cleanly.
+		await direct.call(LEAD_CH.callActive, true, "lease-2");
+		expect(await callTool("held on next call")).toContain("Held for the user's OK");
+		await direct.call(LEAD_CH.callActive, false, "lease-2");
+
+		// Legacy clients without a lease release their hold cleanly even after reconnecting on a new socket.
+		await direct.call(LEAD_CH.callActive, true);
+		expect(await callTool("held by legacy")).toContain("Held for the user's OK");
+		const reconnected = connect(ext);
+		await reconnected.call(LEAD_CH.callActive, false);
+		expect(await callTool("sent after legacy hangup")).not.toContain("Held for the user's OK");
+		expect(sentToTasks).toHaveLength(2);
+	} finally {
+		ext.dispose();
+	}
 });

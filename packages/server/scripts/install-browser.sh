@@ -24,6 +24,13 @@
 # is idempotent: a re-run installs what is missing and leaves running services be,
 # so it never closes a browser an agent is using.
 #
+# Option:
+#   --taskwindow-only  on a box where this script already ran, only bring
+#                     TaskWindow up to the version pinned below and restart its
+#                     daemon if that moved it. Chrome, apt and the desktop are
+#                     left alone. install.sh runs this on every engine update,
+#                     so a box's TaskWindow follows its Ateam release.
+#
 # Env knobs:
 #   ATEAM_BROWSER_VIEW_ADDR  <ip>:<port> noVNC ALSO listens on, beside
 #                     127.0.0.1:6080 (which the desktop app's ssh forward reaches).
@@ -31,12 +38,25 @@
 #                     `tailscale ip`, when an interface owns it) on port 6080, or
 #                     nothing with no tailnet. The VNC password is the second lock,
 #                     not the first: never set this to a public address.
-#   TASKWINDOW_VERSION       the TaskWindow release to pin (default below)
+#   TASKWINDOW_VERSION       a TaskWindow version to install exactly. Default: the
+#                     pin below, which never replaces a newer TaskWindow
 #   ATEAM_BROWSER_ALLOW_NO_SANDBOX  1 explicitly permits Chrome without its sandbox
 #                     on hosts that cannot support it. Never enabled by Ateam setup.
 set -euo pipefail
 
-TASKWINDOW_VERSION="${TASKWINDOW_VERSION:-0.2.13}"
+TASKWINDOW_ONLY=""
+for arg in "$@"; do
+	case "$arg" in
+	--taskwindow-only) TASKWINDOW_ONLY=1 ;;
+	*)
+		printf '\n!! unknown option: %s (the only option is --taskwindow-only)\n' "$arg" >&2
+		exit 1
+		;;
+	esac
+done
+
+TW_EXACT="${TASKWINDOW_VERSION:+1}"
+TASKWINDOW_VERSION="${TASKWINDOW_VERSION:-0.2.22}"
 # The Chrome Web Store id of TaskWindow; the store build pairs with the daemon by
 # this origin, so nobody has to click through a pairing.
 TASKWINDOW_EXTENSION_ID="adbfpkbjndcpjihceobeegkokblgifpe"
@@ -88,8 +108,10 @@ die() {
 
 if [ "$(id -u)" = 0 ]; then die "run this as the user that owns the agents, not as root"; fi
 [ "$SVC_MGR" != none ] || die "no systemd (and not a Sprite) on this box: nothing to keep the browser running"
-command -v apt-get >/dev/null || die "this installer needs a Debian/Ubuntu box (apt-get)"
-sudo -n true 2>/dev/null || die "this needs passwordless sudo once, for apt and Chrome's policy directory"
+if [ -z "$TASKWINDOW_ONLY" ]; then
+	command -v apt-get >/dev/null || die "this installer needs a Debian/Ubuntu box (apt-get)"
+	sudo -n true 2>/dev/null || die "this needs passwordless sudo once, for apt and Chrome's policy directory"
+fi
 command -v curl >/dev/null || die "curl is required"
 
 # The node the engine runs on, which install.sh pinned in its launcher and whose
@@ -107,11 +129,121 @@ NPM="$(dirname "$NODE")/npm"
 # browser installation working until an engine with desktop.js is installed.
 ENGINE_DIR="$(sed -n 's|^exec [^ ]* "\(.*\)/cli.js".*|\1|p' "$BIN_DIR/ateam" 2>/dev/null)"
 DESKTOP_ENTRY="$ENGINE_DIR/desktop.js"
-if [ ! -f "$DESKTOP_ENTRY" ]; then
+if [ -z "$TASKWINDOW_ONLY" ] && [ ! -f "$DESKTOP_ENTRY" ]; then
 	info "this engine predates desktop control; installing the compatible browser viewer"
 	# Pin the last compatible implementation rather than duplicating its stack.
 	# Updating the engine and rerunning this installer enables desktop control.
 	curl -fsSL https://raw.githubusercontent.com/clawnify/ateam/e880aa5cc109d145fd251ed129f4ece38ec59bad/packages/server/scripts/install-browser.sh | bash
+	exit 0
+fi
+
+# ---------------------------------------------------------- taskwindow -----
+
+# Into its own prefix: no sudo, no global npm, and the version this Ateam release
+# pins. A newer one already there is kept: replacing it would be a downgrade, and
+# restarting the daemon for it takes the browser from every agent for nothing.
+# A TASKWINDOW_VERSION set by hand is installed exactly, older or not.
+install_taskwindow() {
+	local have
+	have="$("$NODE" -p "require('$TW_PREFIX/node_modules/taskwindow/package.json').version" 2>/dev/null || true)"
+	# Exits 0 when $1 (installed) should be replaced by $2 (wanted): $1 is an
+	# older x.y.z, or $2 isn't one (a dist-tag asked for by hand).
+	if [ -z "$have" ] || { [ -n "$TW_EXACT" ] && [ "$have" != "$TASKWINDOW_VERSION" ]; } || "$NODE" -e '
+		const parse = (s) => (/^\d+\.\d+\.\d+$/.test(s) ? s.split(".").map(Number) : null);
+		const [have, want] = process.argv.slice(1).map(parse);
+		if (!want) process.exit(0);
+		if (!have) process.exit(1);
+		for (let i = 0; i < 3; i++) if (have[i] !== want[i]) process.exit(have[i] < want[i] ? 0 : 1);
+		process.exit(1);' "$have" "$TASKWINDOW_VERSION"; then
+		PATH="$(dirname "$NODE"):$PATH" "$NPM" install --prefix "$TW_PREFIX" --omit=dev --no-audit --no-fund \
+			"taskwindow@$TASKWINDOW_VERSION" >/dev/null || die "npm install taskwindow@$TASKWINDOW_VERSION failed"
+		TW_UPGRADED=1
+	fi
+	[ -f "$TW_ENTRY" ] || die "taskwindow installed without $TW_ENTRY"
+	TW_INSTALLED="$("$NODE" -p "require('$TW_PREFIX/node_modules/taskwindow/package.json').version")"
+	if [ -n "${TW_UPGRADED:-}" ]; then
+		info "TaskWindow ${have:-(none)} -> $TW_INSTALLED"
+	elif [ "$TW_INSTALLED" = "$TASKWINDOW_VERSION" ]; then
+		info "TaskWindow $TW_INSTALLED: up to date"
+	else
+		info "TaskWindow $TW_INSTALLED: kept (this release pins $TASKWINDOW_VERSION)"
+	fi
+	# The version is pinned here, so the daemon must not tell agents to update it.
+	install -d -m 700 "$HOME/.taskwindow"
+	touch "$HOME/.taskwindow/no-update-check"
+	# Nor should anyone run TaskWindow's own updater here: it installs a second
+	# copy under $TW_PREFIX/lib that the service never runs, and writes a login
+	# unit this box can't start. TaskWindow releases that know this file refuse
+	# to update or install a service, and print it instead.
+	printf '%s\n' "Ateam installed this TaskWindow and keeps it at the version each Ateam release was tested with. To update it, update the box in the Ateam app." >"$HOME/.taskwindow/managed"
+}
+
+# TaskWindow releases before 0.2.22 let `taskwindow update` run here. It left a
+# login unit running this prefix's daemon, plus an npm copy under lib/ and bin/
+# that nothing uses. That unit's daemon keeps the port, so ateam-taskwindow can't
+# start, and the old version answers until the box reboots. Only a unit that runs
+# this prefix is removed: one set up by hand for another TaskWindow is not ours.
+remove_stray_taskwindow() {
+	local unit="$HOME/.config/systemd/user/taskwindow.service"
+	# Its daemon runs the same file as ateam-taskwindow, so it is stopped by its
+	# unit, never by matching processes on the path.
+	if [ -f "$unit" ] && grep -qF "$TW_PREFIX/" "$unit"; then
+		XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" \
+			systemctl --user disable --now taskwindow.service >/dev/null 2>&1 || true
+		rm -f "$unit"
+		XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" systemctl --user daemon-reload >/dev/null 2>&1 || true
+		info "removed the second TaskWindow service that TaskWindow's own updater set up"
+	fi
+	if [ -d "$TW_PREFIX/lib/node_modules/taskwindow" ]; then
+		rm -rf "${TW_PREFIX:?}/lib" "${TW_PREFIX:?}/bin"
+		info "removed the unused TaskWindow copy under $TW_PREFIX/lib"
+	fi
+}
+
+tw_port_holder() {
+	ss -ltnpH "sport = :$TASKWINDOW_PORT" 2>/dev/null | grep -o 'pid=[0-9]*' | head -1 | cut -d= -f2
+}
+
+tw_running_version() {
+	curl -fsS "http://127.0.0.1:$TASKWINDOW_PORT/health" 2>/dev/null | sed -n 's/.*"version":"\([^"]*\)".*/\1/p'
+}
+
+# Whether ateam-taskwindow needs a restart: new files, or a daemon still running
+# other code than what is installed (an earlier restart that failed, or a daemon
+# started before the files changed). Files alone can't say what is running.
+tw_needs_restart() {
+	[ -n "${TW_UPGRADED:-}" ] || [ "$(tw_running_version)" != "$TW_INSTALLED" ]
+}
+
+if [ -n "$TASKWINDOW_ONLY" ]; then
+	step "update TaskWindow to $TASKWINDOW_VERSION"
+	[ -f "$VNC_PASS_FILE" ] || die "the browser isn't installed on this box: run this script without --taskwindow-only"
+	install_taskwindow
+	remove_stray_taskwindow
+	if tw_needs_restart; then
+		# Only the daemon restarts. Chrome, its tabs and the desktop stay up; agents'
+		# browser calls fail for the few seconds until it answers again.
+		if [ "$SVC_MGR" = systemd ]; then
+			sudo -n systemctl restart ateam-taskwindow.service ||
+				die "couldn't restart ateam-taskwindow.service (this needs passwordless sudo)"
+		else
+			"$SPRITE_ENV" services restart ateam-taskwindow >/dev/null ||
+				die "couldn't restart the ateam-taskwindow service"
+		fi
+		for _ in $(seq 1 30); do
+			if curl -fsS "http://127.0.0.1:$TASKWINDOW_PORT/health" 2>/dev/null | grep -F "\"version\":\"$TW_INSTALLED\"" >/dev/null; then
+				info "TaskWindow $TW_INSTALLED is running"
+				exit 0
+			fi
+			sleep 1
+		done
+		pid="$(tw_port_holder)"
+		if [ -n "$pid" ]; then
+			die "TaskWindow didn't come back on $TW_INSTALLED: port $TASKWINDOW_PORT is held by pid $pid ($(ps -o args= -p "$pid" 2>/dev/null | cut -c1-120)), running $(tw_running_version || true)"
+		fi
+		die "TaskWindow didn't come back on $TW_INSTALLED: check the ateam-taskwindow service"
+	fi
+	info "TaskWindow $TW_INSTALLED is running"
 	exit 0
 fi
 
@@ -122,7 +254,7 @@ case "$(dpkg --print-architecture)" in
 amd64) CHROME_DEB=google-chrome-stable_current_amd64.deb ;;
 *) die "Google Chrome ships for amd64 only, and this box is $(dpkg --print-architecture)" ;;
 esac
-PKGS="xvfb openbox x11vnc novnc xdotool scrot feh fonts-noto-color-emoji"
+PKGS="xvfb openbox x11vnc novnc xdotool x11-xserver-utils scrot feh fonts-noto-color-emoji"
 # xfdesktop only paints the wallpaper and icons. The menu bar is the panel's.
 if [ -n "$DESKTOP_SURFACE" ]; then PKGS="$PKGS xfce4-panel"; fi
 if ! command -v google-chrome >/dev/null; then
@@ -311,19 +443,9 @@ exec /usr/bin/Xvfb $DISPLAY_NUM -screen 0 ${DISPLAY_WIDTH}x${DISPLAY_HEIGHT}x24 
 EOF
 chmod +x "$XVFB_LAUNCHER"
 
-# ---------------------------------------------------------- taskwindow -----
-
 step "[3/6] install TaskWindow $TASKWINDOW_VERSION"
-# Into its own prefix: no sudo, no global npm, and a pinned version per box.
-if [ "$("$NODE" -p "require('$TW_PREFIX/node_modules/taskwindow/package.json').version" 2>/dev/null)" != "$TASKWINDOW_VERSION" ]; then
-	PATH="$(dirname "$NODE"):$PATH" "$NPM" install --prefix "$TW_PREFIX" --omit=dev --no-audit --no-fund \
-		"taskwindow@$TASKWINDOW_VERSION" >/dev/null || die "npm install taskwindow@$TASKWINDOW_VERSION failed"
-	TW_UPGRADED=1
-fi
-[ -f "$TW_ENTRY" ] || die "taskwindow installed without $TW_ENTRY"
-# The version is pinned here, so the daemon must not tell agents to update it.
-install -d -m 700 "$HOME/.taskwindow"
-touch "$HOME/.taskwindow/no-update-check"
+install_taskwindow
+remove_stray_taskwindow
 
 # ------------------------------------------------------------ services -----
 
@@ -403,7 +525,7 @@ if [ "$SVC_MGR" = systemd ]; then
 	# shellcheck disable=SC2046,SC2086
 	sudo systemctl enable --now $(printf '%s.service ' $SERVICES) >/dev/null 2>&1
 	if [ -n "$DESKTOP_CHANGED" ]; then sudo systemctl restart ateam-novnc.service; fi
-	if [ -n "${TW_UPGRADED:-}" ]; then sudo systemctl restart ateam-taskwindow.service; fi
+	if tw_needs_restart; then sudo systemctl restart ateam-taskwindow.service; fi
 	if [ -n "$DESKTOP_SURFACE_STALE" ]; then sudo systemctl restart ateam-desktop-surface.service; fi
 else
 	# On a Sprite, deleting or restarting a service kills what it started, so a
@@ -452,7 +574,7 @@ else
 		"$SPRITE_ENV" services create "$@" >/dev/null
 		info "$name: created"
 	done < <(service_specs)
-	if [ -n "${TW_UPGRADED:-}" ]; then "$SPRITE_ENV" services restart ateam-taskwindow >/dev/null; fi
+	if tw_needs_restart; then "$SPRITE_ENV" services restart ateam-taskwindow >/dev/null; fi
 	if [ -n "$DESKTOP_SURFACE_STALE" ]; then "$SPRITE_ENV" services restart ateam-desktop-surface >/dev/null; fi
 fi
 if [ -n "$DISPLAY_STALE" ]; then

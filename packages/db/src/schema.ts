@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
-import { index, integer, sqliteTable, text } from "drizzle-orm/sqlite-core";
+import { index, integer, sqliteTable, text, uniqueIndex } from "drizzle-orm/sqlite-core";
 
 // Local-only SQLite schema (text-uuid PKs, epoch-ms timestamps, JSON columns).
 // Collapsed model: 1 task = 1 worktree = 1 branch. The project's main worktree
@@ -15,6 +15,7 @@ const epochMs = (name: string) => integer(name, { mode: "number" }).$defaultFn((
 
 export type KanbanColumn = "todo" | "running" | "needs_attention" | "review" | "merged";
 
+/** As protocol's AgentStatus: ask its runsAgent whether a tab runs an agent. */
 export type AgentStatus = "idle" | "running" | "awaiting_input" | "stopped";
 
 export type PrState = "open" | "merged" | "closed";
@@ -52,6 +53,8 @@ export type LoopRunStatus = "ok" | "error" | "done";
 /** A question an agent asked the user (ask_user); mirrors @ateam/protocol's
  *  TaskQuestionDTO, which documents each field. */
 export interface TaskQuestion {
+	/** The authenticated tab that asked. Absent on older questions. */
+	askingTerminalId?: string;
 	id: string;
 	text: string;
 	options: string[];
@@ -61,6 +64,16 @@ export interface TaskQuestion {
 	select?: "one" | "many";
 	kind?: "permission" | "askUserQuestion";
 	pageId?: string;
+}
+
+/** A message from the Lead or the user that did not reach the task's agent;
+ *  mirrors @ateam/protocol's TaskUndeliveredDTO, which documents each field. */
+export interface TaskUndelivered {
+	state: "failed" | "stalled";
+	from: ("lead" | "user")[];
+	why: string;
+	opening: string;
+	at: number;
 }
 
 /** A task or loop an agent proposed (propose_task / propose_loop); mirrors
@@ -77,6 +90,28 @@ export interface TaskProposal {
 	dailyAt?: string;
 	followUp?: string;
 	proposedAt: number;
+}
+
+/**
+ * What the user did with a proposal once it left `proposals`: created from it,
+ * or dismissed. Kept on the proposing task for its agent (proposals.ts), which
+ * is not woken for it: the next turn's hook carries it in (`told` after that),
+ * get_board lists it, and propose_task refuses to repeat a created one.
+ */
+export interface ProposalOutcome {
+	/** The proposal's id. */
+	id: string;
+	kind: "task" | "loop";
+	/** The proposal's name, as the agent gave it. */
+	name: string;
+	outcome: "created" | "dismissed";
+	/** What the user created from it, named as they saved it (they may have
+	 *  edited the dialog). `id` is a task's, when the client knew it; the task
+	 *  can live on another engine. */
+	created?: { id?: string; name: string };
+	at: number;
+	/** The agent has been told: a turn's note, get_board, or a refusal. */
+	told?: boolean;
 }
 
 /** The task's page, without its HTML (that lives in task_pages); mirrors
@@ -99,6 +134,8 @@ export interface QuestionChoice {
 }
 
 export interface GitStatusSnapshot {
+	/** HEAD has a commit outside the base branch. Absent on older snapshots or unknown bases. */
+	hasBranchCommits?: boolean;
 	ahead: number;
 	behind: number;
 	dirty: number;
@@ -178,6 +215,7 @@ export const tasks = sqliteTable(
 		/** When the task's agent first drove the box's browser (a TaskWindow tool
 		 *  call, see the BrowserUse hook); null while it never has. */
 		browserUsedAt: integer("browser_used_at"),
+		browserHost: text("browser_host"),
 		/**
 		 * Off the board: hidden from every task list (the board, the phone, the
 		 * agents' get_board and list_peers) but kept whole, worktree and branch
@@ -200,15 +238,23 @@ export const tasks = sqliteTable(
 		/** The `lastEventAt` the summary covers. Activity after it makes the
 		 *  summary stale, so the next quiet spell writes a new one. */
 		summaryAsOf: integer("summary_as_of"),
-		/** What the agent asked the user (ask_user) and waits on; null when
-		 *  nothing is pending. One at a time: a new ask replaces it. */
+		/** The question currently shown by every client. */
 		question: text("question", { mode: "json" }).$type<TaskQuestion>(),
+		/** Later questions on the same task, in the order they arrived. */
+		queuedQuestions: text("queued_questions", { mode: "json" }).$type<TaskQuestion[]>(),
 		/** The page the agent made for the user (show_page); its HTML is in
 		 *  task_pages, so listing the board never reads it. */
 		page: text("page", { mode: "json" }).$type<TaskPage>(),
 		/** Tasks and loops the agent proposed for the user to start; null or
 		 *  empty when none is pending. Oldest first, a few at most. */
 		proposals: text("proposals", { mode: "json" }).$type<TaskProposal[]>(),
+		/** What became of this task's decided proposals, newest last; server-side
+		 *  only (not in TaskDTO). */
+		proposalOutcomes: text("proposal_outcomes", { mode: "json" }).$type<ProposalOutcome[]>(),
+		/** The last message from the Lead or the user that did not reach the
+		 *  agent (peer-messages.ts in the server); null once an agent of the task
+		 *  has shown up since. */
+		undelivered: text("undelivered", { mode: "json" }).$type<TaskUndelivered>(),
 		lastReplyAt: integer("last_reply_at"),
 		lastEventAt: integer("last_event_at"),
 		isUnread: integer("is_unread", { mode: "boolean" }).default(false),
@@ -245,6 +291,10 @@ export const agentSessions = sqliteTable(
 		 * own id, and for every session that predates this column.
 		 */
 		agentSessionId: text("agent_session_id"),
+		/** Null uses the original terminal address until another conversation takes over this pane. */
+		peerRouteId: text("peer_route_id"),
+		/** OpenCode root that owns the original terminal address across TUI switches. */
+		peerInitialConversation: text("peer_initial_conversation"),
 		status: text("status").$type<AgentStatus>().notNull().default("idle"),
 		pid: integer("pid"),
 		cwd: text("cwd").notNull(),
@@ -253,8 +303,12 @@ export const agentSessions = sqliteTable(
 		exitedAt: integer("exited_at"),
 		/** How this session ended — see `SessionExitReason`. Null while it runs. */
 		exitReason: text("exit_reason").$type<SessionExitReason>(),
+		browserRoute: text("browser_route").$type<"unavailable" | "setup" | "own-unavailable" | "own" | "own-new" | "preferred-new">(),
 	},
-	(t) => [index("agent_sessions_task_idx").on(t.taskId)],
+	(t) => [
+		index("agent_sessions_task_idx").on(t.taskId),
+		uniqueIndex("agent_sessions_peer_route_idx").on(t.peerRouteId),
+	],
 );
 
 export const agentEvents = sqliteTable(
@@ -308,6 +362,7 @@ export const settings = sqliteTable("settings", {
 		mode: "boolean",
 	}).default(true),
 	hookPort: integer("hook_port"),
+	installationId: text("installation_id"),
 	terminalFontFamily: text("terminal_font_family"),
 	terminalFontSize: integer("terminal_font_size"),
 	notificationsMuted: integer("notifications_muted", { mode: "boolean" }),
@@ -407,6 +462,10 @@ export const peerMessages = sqliteTable(
 		/** An agent on another box (cross-box): JSON of RemoteSenderDTO, for the
 		 *  recipient's header. Its fromTerminalId is then `ateam:task:<its task id>`. */
 		fromRemote: text("from_remote"),
+		/** The sender's tab label at send time, before a sibling can close and renumber it. */
+		fromTabLabel: text("from_tab_label"),
+		/** Null for task-wide delivery. Otherwise identifies the addressed tab's session row. */
+		toTerminalId: text("to_terminal_id"),
 		toTaskId: text("to_task_id")
 			.notNull()
 			.references(() => tasks.id, { onDelete: "cascade" }),

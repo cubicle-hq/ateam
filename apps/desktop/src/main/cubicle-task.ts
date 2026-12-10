@@ -116,13 +116,6 @@ export async function provisionCubicleTask(
 		}
 		progress("connection", "Checking Cubicle permissions");
 		await cubicle.ensurePermissions(CUBICLE_TASK_SCOPE, (stage) => progress("connection", stage));
-		// The private network before any Box: a helper that cannot be repaired stops here.
-		progress("connection", "Checking the private network");
-		await cubicle.tunnel.ensure({
-			interactive: true,
-			progress: (stage) => progress("connection", stage),
-		});
-
 		const sandboxProgress = (stage: string) => progress("sandbox", stage);
 		sandboxProgress("Looking for the project image");
 		const [snapshots, boxes] = await Promise.all([cubicle.listSnapshots(), cubicle.boxNames()]);
@@ -146,15 +139,19 @@ export async function provisionCubicleTask(
 				clearInterval(timer);
 			}
 		};
-		const image = reuse ? undefined : (projectImage?.id ?? (await baseImage()));
+		const golden =
+			!environment && !projectImage
+				? await cubicle.prepareGolden(source.repoPath, baseImage)
+				: undefined;
+		const image = reuse || golden ? undefined : (projectImage?.id ?? (await baseImage()));
 		// A Box with the Ateam image has the engine and agents; one from the base image has not.
-		const prepared = reuse || image !== undefined;
+		const prepared = reuse || image !== undefined || golden?.prepared;
 
 		// Package while the Box starts, when what the Box already holds is known up front.
 		let packaging: Promise<RepositorySnapshot> | undefined;
 		if (!reuse) {
 			packaging = snapshotRepository(source.repoPath, (detail) => progress("repository", detail), {
-				have: projectImage?.head,
+				have: projectImage?.head ?? golden?.head,
 			});
 			packaging.catch(() => {});
 		}
@@ -174,7 +171,7 @@ export async function provisionCubicleTask(
 			alias = await cubicle.provision(
 				{ provider: "cubicle", name, region: "", size: "2", resume: reuse },
 				sandboxProgress,
-				{ snapshotId: image, disposable: !reuse && !deps.keepFailed },
+				{ snapshotId: image, forkId: golden?.id, disposable: !reuse && !deps.keepFailed },
 			);
 			const target = alias;
 			const capture = async (command: string): Promise<string> => {
@@ -253,6 +250,7 @@ export async function provisionCubicleTask(
 				const tasks = (await backend.handle(CH.tasksList, [project.id])) as TaskDTO[];
 				const existing = tasks.find((t) => t.name === CUBICLE_ENVIRONMENT_TASK);
 				if (existing) {
+					await deps.configureAgent(target);
 					usable = true;
 					await aggregate.handle(CH.projectsList, []);
 					await aggregate.handle(CH.tasksList, [project.id]);

@@ -6,6 +6,7 @@
 import type {
 	BoxLinkDTO,
 	BoxWake,
+	BrowserAccess,
 	ConnectionDTO,
 	ConnectStep,
 	DotfilesConfig,
@@ -15,6 +16,9 @@ import type {
 	PairingInviteDTO,
 	PairingStatusDTO,
 	ProjectDTO,
+	ProxyCheck,
+	ProxyPatch,
+	ProxyStatus,
 	RepoAccessDTO,
 	SystemInfo,
 	TaskDTO,
@@ -55,11 +59,22 @@ export const HOST_CH = {
 	pairingLock: "host:pairingLock",
 	/** Every held box in one QR for Ateam Go (Settings → Boxes → Pair your iPhone). */
 	phonePairing: "host:phonePairing",
+	sharedBrowserSet: "host:sharedBrowserSet",
+	sharedBrowserRevoke: "host:sharedBrowserRevoke",
 	crossBoxStatus: "host:crossBoxStatus",
 	crossBoxSet: "host:crossBoxSet",
+	macLinkStatus: "host:macLinkStatus",
+	macBrowserSelect: "host:macBrowserSelect",
+	macBrowserSessions: "host:macBrowserSessions",
+	macBrowserDecide: "host:macBrowserDecide",
+	evtMacBrowserSessions: "host:evtMacBrowserSessions",
+	macLinkSet: "host:macLinkSet",
+	/** Put this Mac (null) or a box in Linked, or take it out (the Settings → Boxes map). */
+	linkedSet: "host:linkedSet",
 	/** Clone+register a repo onto a specific box (connect it first). */
 	provision: "host:provision",
 	createCubicleTask: "host:create-cubicle-task",
+	openCubicleDesktop: "host:open-cubicle-desktop",
 	listCubiclePorts: "host:list-cubicle-ports",
 	openCubiclePreview: "host:open-cubicle-preview",
 	closeCubiclePreview: "host:close-cubicle-preview",
@@ -81,6 +96,10 @@ export const HOST_CH = {
 	dotfilesStatus: "host:dotfilesStatus",
 	prepareDotfiles: "host:prepareDotfiles",
 	applyDotfiles: "host:applyDotfiles",
+	/** A connected box's own proxy (v39). */
+	proxyStatus: "host:proxyStatus",
+	updateProxy: "host:updateProxy",
+	checkProxy: "host:checkProxy",
 	/** A connected box's GitHub access, handing it a token, and its per-repo access. */
 	githubAccess: "host:githubAccess",
 	connectGithub: "host:connectGithub",
@@ -101,6 +120,7 @@ export const HOST_CH = {
 	cubicleOpenBrowser: "host:cubicleOpenBrowser",
 	cubicleDisconnect: "host:cubicleDisconnect",
 	/** The project image lifecycle: its state, and saving the environment Box as the image. */
+	cubicleProjectPrepare: "host:cubicleProjectPrepare",
 	cubicleProjectStatus: "host:cubicleProjectStatus",
 	cubicleProjectSave: "host:cubicleProjectSave",
 	/** Which wake providers have a key saved on this Mac (see AteamHost.wakeStatus). */
@@ -124,6 +144,8 @@ export const HOST_CH = {
  *  (`tailscale up`), as it appears in installer output: followed by whitespace once
  *  the whole link has arrived. */
 export const TAILSCALE_LOGIN_URL = /https:\/\/login\.tailscale\.com\/a\/[A-Za-z0-9]+(?=\s)/;
+
+export type HostConnection = ConnectionDTO & { updating?: boolean };
 
 /** How a box update went: installed over SSH, or started by the box's own engine. */
 export type BoxUpdateResult = { via: "ssh" } | { via: "self"; started: boolean; logPath: string };
@@ -305,6 +327,10 @@ export interface PhonePairingBox {
 	/** locked: in the link with a code. open: in it by its address alone. noPort:
 	 *  the phone can't reach it. failed: the box didn't answer (`error` says how). */
 	state: "locked" | "open" | "noPort" | "failed";
+	/** The one-time pairing code issued for this box when `state === "locked"`. */
+	code?: string;
+	/** Paired device count sampled right before issuing the code, when `state === "locked"`. */
+	devices?: number;
 	error?: string;
 }
 
@@ -343,17 +369,48 @@ export interface HostStatus {
  */
 /** Cross-box as Settings → Boxes shows it: the switch, and each held box's links. */
 export interface CrossBoxStatusDTO {
+	pendingBrowserHosts?: string[];
+	pending: number;
+	waiting: string[];
 	on: boolean;
+	/** Boxes taken out of Linked on the map (client.unlinked). */
+	unlinked?: string[];
 	boxes: {
 		alias: string;
 		/** Why it is left out, or why other boxes can't reach it. */
 		problem?: string;
+		sharedBrowser?: boolean;
 		links: BoxLinkDTO[];
 	}[];
 }
 
+/** This Mac in its boxes' links (v40, main/mac-link.ts). */
+export interface MacBrowserSession {
+	id: string;
+	box: string;
+	task: string;
+	taskId: string;
+	terminalId: string;
+	state: "pending" | "allowed";
+	expiresAt: number;
+}
+
+export interface MacLinkStatusDTO {
+	on: boolean;
+	/** What this Mac is called on the boxes. */
+	name: string;
+	/** The boxes held right now. */
+	boxes: {
+		alias: string;
+		linked: boolean;
+		browserSelected?: boolean;
+		/** Why it isn't linked. */
+		problem?: string;
+	}[];
+}
+
 export interface AteamHost {
-	list(): Promise<ConnectionDTO[]>;
+	list(): Promise<HostConnection[]>;
 	/** Add an engine (idempotent if already held). `null` is a no-op — local is permanent. */
 	connect(alias: string | null, opts?: ConnectOptions): Promise<HostStatus>;
 	/** Drop a connected box (never local). */
@@ -397,18 +454,41 @@ export interface AteamHost {
 	pairingRevoke(alias: string, id: string): Promise<PairingStatusDTO>;
 	/** Lock an open box to the devices paired with it, starting with this Mac. */
 	pairingLock(alias: string): Promise<PairingStatusDTO>;
-	/** The QR that puts every box this Mac holds on a phone: a fresh code for each
-	 *  locked one, the address alone for an open one. */
-	phonePairing(): Promise<PhonePairing>;
+	/** The QR and link that puts held boxes on a phone: a fresh code for each
+	 *  locked one, the address alone for an open one. Pass `aliases` to include
+	 *  only selected boxes. */
+	phonePairing(aliases?: string[]): Promise<PhonePairing>;
 	/** Whether the boxes reach each other (cross-box, v30), and how each one's
 	 *  links are doing. */
+	sharedBrowserSet(
+		worker: string,
+		owner: string,
+		access: BrowserAccess | null,
+	): Promise<CrossBoxStatusDTO>;
+	sharedBrowserRevoke(owner: string, device: string): Promise<PairingStatusDTO>;
 	crossBoxStatus(): Promise<CrossBoxStatusDTO>;
 	/** Turn cross-box on or off: links are set up, or taken down, on every box. */
 	crossBoxSet(on: boolean): Promise<CrossBoxStatusDTO>;
+	/** Whether this Mac's tasks and its boxes' reach each other (v40), and which
+	 *  boxes are linked with it. */
+	macLinkStatus(): Promise<MacLinkStatusDTO>;
+	macBrowserSelect(box: string, on: boolean): Promise<MacLinkStatusDTO>;
+	macBrowserSessions(): Promise<MacBrowserSession[]>;
+	macBrowserDecide(id: string, allow: boolean): Promise<void>;
+	onMacBrowserSessions(cb: () => void): () => void;
+	/** Turn that on or off: this Mac joins, or leaves, the links of every box it holds. */
+	macLinkSet(on: boolean): Promise<MacLinkStatusDTO>;
+	/** Put this Mac (`null`) or a box in Linked on the Settings → Boxes map, or take
+	 *  it out: everything in Linked reaches everything else in it. */
+	linkedSet(
+		member: string | null,
+		linked: boolean,
+	): Promise<{ cross: CrossBoxStatusDTO; mac: MacLinkStatusDTO }>;
 	/** Connect the box if needed, then clone+register a repo ON it from its remote URL
 	 *  (so a task can run there). Returns the box's project row for that repo. */
 	provision(alias: string, input: { cloneUrl: string }): Promise<ProjectDTO>;
 	createCubicleTask(input: CubicleTaskInput): Promise<CubicleTaskResult>;
+	openCubicleDesktop(taskId: string): Promise<{ url: string }>;
 	listCubiclePorts(taskId: string): Promise<number[]>;
 	openCubiclePreview(taskId: string, port: number): Promise<{ url: string }>;
 	closeCubiclePreview(url: string): Promise<void>;
@@ -443,6 +523,12 @@ export interface AteamHost {
 	dotfilesStatus(alias: string): Promise<DotfilesStatus>;
 	prepareDotfiles(alias: string, config: DotfilesConfig): Promise<DotfilesPlan>;
 	applyDotfiles(alias: string, planId: string): Promise<DotfilesStatus>;
+	/** A connected box's own proxy (v39): where it is and what goes out through it. */
+	proxyStatus(alias: string): Promise<ProxyStatus>;
+	/** Save its address or switches. The address, password and all, goes to the box only. */
+	updateProxy(alias: string, patch: ProxyPatch): Promise<ProxyStatus>;
+	/** The address sites see through the box's proxy. */
+	checkProxy(alias: string): Promise<ProxyCheck>;
 	/** A connected box's GitHub access: what its gh and git sign in with. */
 	githubAccess(alias: string): Promise<GithubAccessDTO>;
 	/** Hand a connected box a GitHub token; answers its new access. Rejects with a
@@ -458,7 +544,7 @@ export interface AteamHost {
 	/** Which provisioning secrets are already saved (booleans, never the values). */
 	secretsStatus(): Promise<SecretsStatus>;
 	/** Persist provider credentials (encrypted at rest). Empty string clears one. */
-	saveSecrets(patch: { hetznerToken?: string; tailscaleAuthKey?: string }): Promise<SecretsStatus>;
+	saveSecrets(patch: { hetznerToken?: string; tailscaleAuthKey?: string; fireworksApiKey?: string }): Promise<SecretsStatus>;
 	/** The provider's real regions + sizes for the given token (or the saved one). */
 	providerOptions(token?: string): Promise<ProviderOptions>;
 	cubicleStatus(retryImage?: boolean): Promise<CubicleStatus>;
@@ -468,6 +554,7 @@ export interface AteamHost {
 	/** Deletes the stored key on this Mac; revoking happens in the Cubicle Dashboard. */
 	cubicleDisconnect(): Promise<CubicleStatus>;
 	/** `projectId` is the project on this Mac. */
+	cubicleProjectPrepare(projectId: string): Promise<void>;
 	cubicleProjectStatus(projectId: string): Promise<CubicleProjectStatus>;
 	/** Stops the environment Box and saves its disk as the project image. */
 	cubicleProjectSave(projectId: string): Promise<CubicleProjectStatus>;

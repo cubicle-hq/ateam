@@ -162,6 +162,7 @@ export function createDesktopServer(opts: {
 							if (!tcp.destroyed) tcp.write(data);
 						},
 						() => control.canInput(id),
+						() => control.viewerInput(id),
 					);
 					viewers.set(id, { gate, socket: ws });
 					let alive = true;
@@ -210,6 +211,7 @@ export function createDesktopServer(opts: {
 		server,
 		close() {
 			control.close();
+			desktop.close();
 			for (const v of viewers.values()) v.socket.terminate();
 			wss.close();
 			for (const s of servers) s.close();

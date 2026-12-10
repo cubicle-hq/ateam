@@ -11,6 +11,7 @@ export async function openCubiclePreviewBrowser(
 	alias: string,
 	address: string,
 	port: number,
+	viewUrl: (base: string) => string = (base) => base,
 ): Promise<{ url: string }> {
 	const tunnel = await openCubicleTunnel(alias, address, port);
 	if (owner.isDestroyed()) {
@@ -29,11 +30,12 @@ export async function openCubiclePreviewBrowser(
 	}
 	const origin = new URL(tunnel.url).origin;
 	allowedOrigins.add(origin);
-	owned.set(tunnel.url, () => {
+	const url = viewUrl(tunnel.url);
+	owned.set(url, () => {
 		allowedOrigins.delete(origin);
 		tunnel.close();
 	});
-	return { url: tunnel.url };
+	return { url };
 }
 
 export function closeCubiclePreviewBrowser(owner: WebContents, url: string): void {
@@ -89,7 +91,7 @@ export function guardCubiclePreviewBrowser(owner: WebContents): void {
 				const origin = new URL(target).origin;
 				const owned = previews.get(owner);
 				const current = guest.getURL();
-				if (owned?.has(`${origin}/`) && (!current || new URL(current).origin === origin)) return;
+				if (owned && [...owned.keys()].some((url) => new URL(url).origin === origin) && (!current || new URL(current).origin === origin)) return;
 			} catch {
 				// An empty or invalid URL has no preview origin.
 			}

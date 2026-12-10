@@ -4,8 +4,8 @@ import type { AteamDb } from "@ateam/db";
 import { bootstrap, repo } from "@ateam/db";
 import { drizzle } from "drizzle-orm/bun-sqlite";
 import * as schema from "../../db/src/schema";
-import { applyAgentQuit } from "../src/pty/agent-quit";
-import { liveAgentIds } from "../src/services";
+import { applyAgentQuit, liveAgent } from "../src/pty/agent-quit";
+import { taskSessionAgents } from "../src/services";
 
 // A pane runs `<agent>; notify AgentExit; exec $SHELL -l`, so the agent can quit
 // while its PTY lives on as a shell. AgentExit is the only word of that ending.
@@ -91,6 +91,33 @@ describe("applyAgentQuit", () => {
 	it("makes the card draw the quit session as the shell it now is", () => {
 		const s = addSession("claude", "a", "idle");
 		applyAgentQuit(db, allLive, s);
-		expect(liveAgentIds(db, allLive, taskId)).toEqual(["shell"]);
+		expect(taskSessionAgents(db, allLive, taskId).agentIds).toEqual(["shell"]);
+	});
+});
+
+describe("liveAgent", () => {
+	const open = () => true;
+
+	it("takes an agent at work in a terminal that is still open", () => {
+		for (const status of ["idle", "running", "awaiting_input"]) {
+			expect(liveAgent(addSession("claude", `t-${status}`, status), open)).toBe(true);
+		}
+	});
+
+	it("refuses a shell, a pane whose agent quit, an ended session and a terminal that is gone", () => {
+		expect(liveAgent(addSession("shell", "sh"), open)).toBe(false);
+		expect(liveAgent(addSession("claude", "quit", "stopped"), open)).toBe(false);
+		const ended = addSession("claude", "ended");
+		repo.updateSession(db, ended.id, { exitedAt: Date.now() });
+		expect(liveAgent(repo.getSessionByTerminal(db, "ended") ?? ended, open)).toBe(false);
+		expect(liveAgent(addSession("claude", "gone"), () => false)).toBe(false);
+	});
+
+	it("takes a quit pane whose listener is asking, but never a shell or an ended one", () => {
+		expect(liveAgent(addSession("opencode", "again", "stopped"), open, true)).toBe(true);
+		expect(liveAgent(addSession("shell", "sh2"), open, true)).toBe(false);
+		const ended = addSession("opencode", "ended", "stopped");
+		repo.updateSession(db, ended.id, { exitedAt: Date.now() });
+		expect(liveAgent(repo.getSessionByTerminal(db, "ended") ?? ended, open, true)).toBe(false);
 	});
 });

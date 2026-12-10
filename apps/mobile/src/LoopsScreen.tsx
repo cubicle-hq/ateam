@@ -2,7 +2,7 @@
 // (Run now, enable/pause, edit, delete) and the same status line. Creating and
 // editing goes through LoopForm, which App renders as a modal so Home's plus
 // can open it too.
-import type { AgentDTO, AteamApi, LoopDTO, TaskDTO } from "@ateam/protocol";
+import type { AgentDTO, AteamApi, Effort, LoopDTO, TaskDTO } from "@ateam/protocol";
 import { boxSupports, loopScheduleLabel } from "@ateam/protocol";
 import Feather from "@expo/vector-icons/Feather";
 import { useEffect, useState } from "react";
@@ -21,6 +21,9 @@ import {
 	View,
 } from "react-native";
 import { AgentIcon } from "./AgentIcon";
+import { EffortPicker } from "./EffortPicker";
+import type { ProjectRow } from "./HomeScreen";
+import { ProjectMark } from "./ProjectSwitcher";
 import { C, CONTENT_MAX } from "./theme";
 
 /** "in 45s" / "in 2m" / "now", or "—" when no next run is scheduled. */
@@ -50,21 +53,27 @@ export function LoopsScreen({
 	api,
 	loops,
 	tasks,
+	projectName,
 	onOpenTask,
 	onCreate,
 	onEdit,
 	onChanged,
 	topInset = 0,
+	bottomInset = 0,
 }: {
 	api: AteamApi;
 	loops: LoopDTO[];
 	tasks: TaskDTO[];
+	/** Owning project name, shown on loop cards while browsing All projects. */
+	projectName?: (projectId: string | null) => string | null;
 	onOpenTask: (task: TaskDTO) => void;
 	onCreate: () => void;
 	onEdit: (loop: LoopDTO) => void;
 	onChanged: (loops: LoopDTO[]) => void;
 	/** The floating top bar's height: the list scrolls under it and starts below it. */
 	topInset?: number;
+	/** The floating bottom dock's height: the list scrolls under it and clears it at the end. */
+	bottomInset?: number;
 }) {
 	const [busy, setBusy] = useState<string | null>(null);
 	const [now, setNow] = useState(Date.now());
@@ -99,8 +108,11 @@ export function LoopsScreen({
 	return (
 		<ScrollView
 			style={styles.root}
-			contentContainerStyle={[styles.content, { paddingTop: topInset + 12 }]}
-			scrollIndicatorInsets={{ top: topInset }}
+			contentContainerStyle={[
+				styles.content,
+				{ paddingTop: topInset + 12, paddingBottom: bottomInset + 24 },
+			]}
+			scrollIndicatorInsets={{ top: topInset, bottom: bottomInset }}
 		>
 			<View style={styles.column}>
 				<View style={styles.head}>
@@ -132,6 +144,7 @@ export function LoopsScreen({
 									</Text>
 								) : null}
 								<Text style={styles.meta} numberOfLines={2}>
+									{projectName?.(l.projectId) ? `${projectName(l.projectId)} · ` : ""}
 									{l.lastStatus === "error" ? (
 										<Text style={styles.err}>{l.lastError ?? "error"}</Text>
 									) : (
@@ -203,6 +216,7 @@ export function LoopForm({
 	api,
 	agents,
 	projectId,
+	projectPicker,
 	boxProtocol,
 	editing,
 	draft,
@@ -212,6 +226,12 @@ export function LoopForm({
 	api: AteamApi;
 	agents: AgentDTO[];
 	projectId: string | null;
+	/** Target project choice while browsing All projects (new manual loop only). */
+	projectPicker?: {
+		options: ProjectRow[];
+		value: string | null;
+		onChange: (key: string) => void;
+	};
 	/** The box's protocol version, which gates Auto mode (a v9 box would store
 	 *  the flag and still launch permission-prompted, wedging an unattended run). */
 	boxProtocol: number;
@@ -228,6 +248,7 @@ export function LoopForm({
 	const [name, setName] = useState(editing?.title ?? from?.name ?? "");
 	const [prompt, setPrompt] = useState(editing?.prompt ?? from?.prompt ?? "");
 	const [followUp, setFollowUp] = useState(editing?.followUp ?? from?.followUp ?? "");
+	const [effort, setEffort] = useState<Effort | null>(editing?.effort ?? null);
 	const [agentId, setAgentId] = useState(
 		editing?.agentId ??
 			(from?.agentId && pickable.some((a) => a.id === from.agentId && a.available)
@@ -246,10 +267,26 @@ export function LoopForm({
 	);
 	const [yolo, setYolo] = useState(editing?.yolo ?? false);
 	const autoSupported = boxSupports("loopAutoMode", boxProtocol);
+	const effortSupported = boxSupports("agentEffort", boxProtocol);
 	const [pickerOpen, setPickerOpen] = useState(false);
+	const [projectPickerOpen, setProjectPickerOpen] = useState(false);
 	const [saving, setSaving] = useState(false);
 	const [error, setError] = useState<string | null>(null);
-	const current = pickable.find((a) => a.id === agentId) ?? pickable[0];
+	const current = editing
+		? (pickable.find((a) => a.id === agentId) ??
+			({ id: agentId, label: agentId, available: true } as AgentDTO))
+		: (pickable.find((a) => a.id === agentId && a.available) ??
+			pickable.find((a) => a.available) ??
+			pickable[0]);
+	// Revalidate the chosen agent for new loops when switching the target project onto another box.
+	useEffect(() => {
+		if (editing) return;
+		if (current && current.id !== agentId) setAgentId(current.id);
+	}, [editing, current, agentId]);
+	const showProjectPicker = !editing && !from && projectPicker && projectPicker.options.length > 1;
+	const currentProject = showProjectPicker
+		? (projectPicker.options.find((p) => p.key === projectPicker.value) ?? projectPicker.options[0])
+		: null;
 	// A calendar ("daily 09:00") is set on the desktop: shown read-only here, and
 	// a save sends no interval, which would silently turn it into one.
 	const onCalendar = !!editing?.cron;
@@ -267,9 +304,10 @@ export function LoopForm({
 		try {
 			const config = {
 				prompt: prompt.trim(),
-				agentId,
+				agentId: current?.id ?? agentId,
 				followUp: followUp.trim(),
 				...(autoSupported ? { yolo } : {}),
+				...(effortSupported && (editing || effort) ? { effort } : {}),
 			};
 			const intervalMs = Number(everyMin) * 60_000;
 			const loops = editing
@@ -314,6 +352,52 @@ export function LoopForm({
 				</View>
 				<ScrollView contentContainerStyle={styles.formContent} keyboardShouldPersistTaps="handled">
 					<View style={styles.column}>
+						{showProjectPicker && currentProject && (
+							<>
+								<Text style={styles.label}>PROJECT</Text>
+								<Pressable
+									style={styles.agentPill}
+									onPress={() => setProjectPickerOpen(true)}
+									accessibilityRole="button"
+									accessibilityLabel={`Project, ${currentProject.name}`}
+								>
+									<ProjectMark owner={currentProject.githubOwner} size={15} />
+									<Text style={styles.agentText} numberOfLines={1}>
+										{currentProject.name}
+									</Text>
+									<Text style={styles.caret}>▾</Text>
+								</Pressable>
+								<Modal
+									visible={projectPickerOpen}
+									transparent
+									animationType="fade"
+									onRequestClose={() => setProjectPickerOpen(false)}
+								>
+									<Pressable style={styles.backdrop} onPress={() => setProjectPickerOpen(false)}>
+										<View style={styles.popover}>
+											{projectPicker.options.map((p) => (
+												<Pressable
+													key={p.key}
+													style={styles.popRow}
+													onPress={() => {
+														projectPicker.onChange(p.key);
+														setProjectPickerOpen(false);
+													}}
+												>
+													<ProjectMark owner={p.githubOwner} size={16} />
+													<Text style={styles.popText} numberOfLines={1}>
+														{p.name}
+													</Text>
+													{p.key === currentProject.key ? (
+														<Text style={styles.popCheck}>✓</Text>
+													) : null}
+												</Pressable>
+											))}
+										</View>
+									</Pressable>
+								</Modal>
+							</>
+						)}
 						<Text style={styles.label}>NAME</Text>
 						<TextInput
 							style={styles.input}
@@ -357,6 +441,16 @@ export function LoopForm({
 								</View>
 							</Pressable>
 						</Modal>
+						{effortSupported && (
+							<EffortPicker
+								api={api}
+								projectId={editing?.projectId ?? projectId}
+								agentId={agentId}
+								loopId={editing?.id}
+								value={effort}
+								onChange={setEffort}
+							/>
+						)}
 						{autoSupported ? (
 							<>
 								<Text style={styles.label}>MODE</Text>

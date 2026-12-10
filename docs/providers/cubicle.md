@@ -1,31 +1,13 @@
 # Cubicle
 
-Cubicle provides persistent Linux Boxes reached over its private WireGuard tunnel.
-Ateam can create a Box directly from the app or attach to an existing Box over SSH.
+The desktop MVP uses Cubicle Core’s staging TypeScript SDK 0.4.0, packaged from commit `d3a8b3a2` in `apps/desktop/vendor`. The default controller is staging. Set `ATEAM_CUBICLE_API_URL` to select another compatible controller.
 
 ## First run
 
-1. Nothing to install by hand. Ateam ships the Cubicle CLI. The first time it needs
-   the private network, it installs Cubicle's network helper and macOS asks for your
-   password once.
-2. In Ateam, open **Settings → Boxes → Add a box → Create a new box**. Select
-   **Cubicle**, click **Connect Cubicle**, and approve the connection in the
-   Cubicle Dashboard. Ateam prepares the reusable image while the form shows progress.
-3. Add or select a local project. In **New task**, select **Run on → New Cubicle
-   sandbox**. Select **Set up project environment** once, so later sandboxes start
-   from a prepared project image (see [Lifecycle](#lifecycle)). Then choose a coding agent.
-   For example, choose Codex and ask it to create a Next.js app and start it on port
-   3000. Complete the agent's sign-in on the Box when prompted.
-4. Open the **Cubicle** menu in the task toolbar and select **Port 3000** to preview
-   the app. Select **Desktop** to open the Box's graphical session.
-
-Verified against Cubicle production with Ateam's desktop development build on
-November 16, 2026. Tested connection approval, image capture, fresh Box
-provisioning, Codex, the desktop, and the in-app port preview.
-
-The lifecycle described below (project images, Box removal, and repair of the network
-helper) is covered by unit tests. It has not yet been run end to end against Cubicle
-production.
+1. Add a local Git project in Ateam. Approve Ateam in the Cubicle Dashboard and choose the organization that will own its boxes.
+2. Ateam prepares a project golden sandbox with the local main branch, falling back to the checked-out commit when the repository has no main branch.
+3. In **New task**, choose an agent. **New Cubicle sandbox** is the initial destination. Ateam uses a disk-only SDK fork by default. Ateam checks the local main branch again before forking and transfers the task checkout and working changes to the fork.
+4. Open the task’s Cubicle menu to preview a port or open its desktop. The SSH gateway supports desktop access without installing the private-network helper. Deployments without a gateway use the CLI tunnel.
 
 ## Set up an existing Box over SSH
 
@@ -104,24 +86,11 @@ access remain separate.
 The desktop Create a box dialog uses **Connect Cubicle** (see
 [cubicle-connect.md](cubicle-connect.md)): the person approves Ateam for one
 organization in the browser and Ateam stores its own key, encrypted, in the main
-process. The CLI login is no longer used. Connect is available on staging and production. The desktop uses
-`https://api.cubicle.sh` by default. To use staging, set
-`ATEAM_CUBICLE_API_URL=https://controller-staging.tailc41a49.ts.net`.
-Box listing, creation, start and SSH key registration use the HTTP API with the key.
-`cubicle connect` and `cubicle ssh-config` still run through the CLI with
-`CB_CLI_API_URL` and `CB_CLI_API_KEY`. Ateam installs and repairs the tunnel helper
-itself (`apps/desktop/src/main/cubicle-tunnel.ts`). Boxes belong to Ateam's own
-account (`ORG/ateam-xxxxxx`), so Resume setup only finds boxes Ateam created.
+process. The SDK uses the approved application key for boxes, forks, files, commands, snapshots and SSH key registration.
 
 ## Lifecycle
 
-Every task worktree gets its own Box. Three images make that fast:
-
-| Image | Holds | Made by | Made when |
-| --- | --- | --- | --- |
-| Ateam image | Engine, Node.js, agent CLIs, Chrome, desktop | Ateam, with no project or credentials | Once per Ateam release and organization |
-| Project image | The Ateam image, plus one project ready to work on | An agent, in the project's environment chat | When you select **Save project image** |
-| Task Box | The project image, plus one worktree | Ateam | Every new sandbox task |
+The organization can reuse an Ateam runtime image with the engine and coding agents. Each local project has a paused golden box named `ateam-gold-<project key>`. Ateam refreshes it on the next sandbox task after the local main branch changes. A manually saved project environment takes precedence and seeds new tasks from its snapshot. Task boxes own independent worktrees.
 
 ### Project environment
 
@@ -152,8 +121,7 @@ environment Box starts again. A Box made from the image starts as a new engine.
 Each sandbox task creates a 2-vCPU Box named after the task. With a project image,
 the Box already has the checkout, its dependencies and the sign-ins. This Mac sends
 only the commits made since the image was saved, plus uncommitted edits, deletions
-and new files that Git does not ignore. Without a project image, the Box starts from
-the Ateam image and receives the whole Git history.
+and new files that Git does not ignore. With the automatic golden sandbox, Ateam forks the disk and sends the changes relative to the golden commit.
 
 The engine creates the task's worktree at the Mac's HEAD and seeds it from the main
 checkout (installed dependencies and env files). Ateam then applies the uncommitted
@@ -178,7 +146,7 @@ Box is never removed this way.
 
 ### When something fails
 
-Ateam checks the Cubicle connection, its permissions and the private network before
+Ateam checks the Cubicle connection and its permissions before
 it creates a Box. A Box whose setup fails afterwards is deleted, so retrying is just
 submitting the task again; there is nothing to resume or clean up. Set
 `ATEAM_CUBICLE_KEEP_FAILED=1` to keep failed Boxes for inspection.
@@ -233,5 +201,4 @@ the standard Cubicle image. A Box made from an older project image keeps its eng
 until a released build of Ateam connects and upgrades it.
 
 New Cubicle tasks default to OpenCode with MiniMax M3.1 Flash through Fireworks AI.
-Ateam copies the selected provider credential to the individual task Box over
-SSH.
+When the Mac has a Fireworks API credential, Ateam copies that credential to the individual task box over SSH. Otherwise, complete agent sign-in on the box.

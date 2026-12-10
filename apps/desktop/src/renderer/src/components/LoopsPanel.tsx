@@ -1,34 +1,36 @@
 import {
 	type AgentDTO,
 	type Alias,
-	aliasLabel,
 	boxSupports,
 	dailyCron,
 	dailyTimeOf,
+	type Effort,
 	type EngineMember,
 	FEATURE_MIN_VERSION,
 	type LoopDTO,
 	loopScheduleLabel,
 	type SettingsResult,
+	type TaskDTO,
 } from "@ateam/protocol";
 import {
 	AlertTriangle,
 	ArrowUp,
 	Check,
 	CheckCircle2,
-	Laptop,
 	Pause,
 	Pencil,
 	Play,
 	Plus,
 	RefreshCw,
-	Server,
 	Trash2,
 	X,
 	Zap,
 } from "lucide-react";
 import { type ReactNode, useEffect, useRef, useState } from "react";
+import { useBoxName } from "../box-name";
+import { moveLoop } from "../lib/loop-move";
 import { AgentPicker } from "./AgentPicker";
+import { EffortPicker } from "./EffortPicker";
 import { EnvironmentPicker, type EnvOption } from "./EnvironmentPicker";
 import { SCHEDULE_PRESETS, type ScheduleKind, SchedulePicker } from "./SchedulePicker";
 
@@ -98,9 +100,9 @@ function memberFor(members: EngineMember[], projectId: string | null): EngineMem
  * The loop dialog, for a scheduled agent session on an environment. With
  * `editing`, it patches that loop in place. The repo is the selected project, so
  * the only placement choice is WHICH environment runs it (this Mac or a box that
- * also has the repo); that's fixed at creation — moving a loop means delete +
- * recreate. Layout and controls mirror the New Task composer: name on top, the
- * prompt as the big field, and a foot of the same pills (agent, environment,
+ * also has the repo). Picking another one for an existing loop moves it on save
+ * (see moveLoop). Layout and controls mirror the New Task composer: name on top,
+ * the prompt as the big field, and a foot of the same pills (agent, environment,
  * Auto mode) so the two dialogs read as one gesture.
  */
 export function LoopForm({
@@ -111,6 +113,7 @@ export function LoopForm({
 	members,
 	agents,
 	envProtocol,
+	loopTask,
 	onInstallAgent,
 	onSaved,
 	onCancel,
@@ -126,10 +129,14 @@ export function LoopForm({
 	members: EngineMember[];
 	agents: AgentDTO[];
 	envProtocol: Record<string, number>;
+	/** The task `editing` owns, when the board has it: a move warns while its run is going. */
+	loopTask?: TaskDTO;
 	onInstallAgent?: (alias: string | null, agentId: string) => Promise<{ loginCommand?: string }>;
-	onSaved: () => void;
+	/** `name` as saved, which a proposal's agent is told (it may be edited). */
+	onSaved: (saved: { name: string }) => void;
 	onCancel: () => void;
 }) {
+	const boxNameOf = useBoxName();
 	// Where the cursor lands when the form opens. A new loop cannot be created
 	// without a name, so it starts there; an existing one already has its name,
 	// so it opens on the prompt, like the composer. Keyed by the loop's id, not
@@ -146,6 +153,7 @@ export function LoopForm({
 	const [name, setName] = useState(editing?.title ?? start?.name ?? "");
 	const [prompt, setPrompt] = useState(editing?.prompt ?? start?.prompt ?? "");
 	const [followUp, setFollowUp] = useState(editing?.followUp ?? start?.followUp ?? "");
+	const [effort, setEffort] = useState<Effort | null>(editing?.effort ?? null);
 	// Default environment: the proposing task's, else this Mac when it has the
 	// repo, else the first box.
 	const [projectId, setProjectId] = useState(
@@ -185,10 +193,26 @@ export function LoopForm({
 	const [saving, setSaving] = useState(false);
 	const [error, setError] = useState<string | null>(null);
 
-	// The engine that will run this loop's sessions — the environment selected
-	// (fixed at creation when editing). Both version-gated features key off it:
-	// their config keys would be stored by an older box and silently ignored.
+	// The engine that will run this loop's sessions: the environment selected,
+	// which for an existing loop may be the one it is moving to. The
+	// version-gated features key off it: their config keys would be stored by an
+	// older box and silently ignored.
 	const ownerAlias: Alias = memberFor(members, projectId)?.alias ?? null;
+	const moving = editing !== undefined && projectId !== editing.projectId;
+	const machineName = (a: Alias) => (a === null ? "the Mac" : boxNameOf(a));
+	const fromAlias: Alias = memberFor(members, editing?.projectId ?? null)?.alias ?? null;
+	// A move takes the loop's notes along only when both ends can: the old one
+	// reads them (loops:state), the new one writes them into its task. The first
+	// end too old for it, by name, so the dialog can say whose update it takes.
+	const tooOldToMove = (a: Alias): a is string =>
+		a !== null && envProtocol[a] !== undefined && !boxSupports("loopMoves", envProtocol[a]);
+	const notesStuckOn = [fromAlias, ownerAlias].find(tooOldToMove);
+	// A run still going where the loop is now: it is not stopped by the move, and
+	// what it writes after the save stays there. Status alone can strand, so it
+	// also needs a live agent session, as the loop's own skip guard does.
+	const runGoing =
+		(loopTask?.agentStatus === "running" || loopTask?.agentStatus === "awaiting_input") &&
+		(loopTask.agentIds ?? []).some((a) => a !== "shell");
 	const gatedBy = (feature: keyof typeof FEATURE_MIN_VERSION) => {
 		if (!ownerAlias) return null;
 		const version = envProtocol[ownerAlias];
@@ -204,32 +228,64 @@ export function LoopForm({
 	// And for calendars: an older engine drops `cron` on update and keeps the old
 	// interval, so the save would look applied and not be.
 	const scheduleBlockedBy = gatedBy("loopSchedules");
+	const effortBlockedBy = gatedBy("agentEffort");
 
 	// The schedule fields to send. A calendar keeps the zone it was set in (so
 	// re-saving from another machine doesn't shift it); a new one takes this
-	// machine's. "other" is a calendar this form can't edit: send nothing, keep it.
+	// machine's. "other" is a calendar this form can't edit: an edit sends
+	// nothing and keeps it, a move carries it as it is.
 	const scheduleInput = (): { intervalMs?: number; cron?: string; timeZone?: string } => {
 		if (schedule.kind === "preset") return { intervalMs: schedule.minutes * 60_000 };
 		if (schedule.kind === "custom") return { intervalMs: Number(everyMin) * 60_000 };
 		if (schedule.kind === "daily") {
 			return { cron: dailyCron(dailyAt), timeZone: editing?.timeZone ?? LOCAL_TZ };
 		}
+		if (moving && editing?.cron) {
+			return { cron: editing.cron, timeZone: editing.timeZone ?? LOCAL_TZ };
+		}
 		return {};
 	};
+	// A calendar on an engine too old for one would be stored as nothing: an
+	// older engine ignores `cron`. Moving a daily loop to such a box must pick an
+	// interval first.
+	const calendarBlocked =
+		(schedule.kind === "daily" || schedule.kind === "other") && scheduleBlockedBy !== null;
 	const scheduleReady =
 		schedule.kind === "custom"
 			? Number(everyMin) >= 1
 			: schedule.kind === "daily"
 				? /^\d{2}:\d{2}$/.test(dailyAt)
 				: true;
-	const ready = name.trim() && prompt.trim() && projectId && scheduleReady;
+	const ready = name.trim() && prompt.trim() && projectId && scheduleReady && !calendarBlocked;
 
 	const submit = async () => {
 		if (!ready) return;
 		setSaving(true);
 		setError(null);
 		try {
-			if (editing) {
+			if (editing && moving) {
+				await moveLoop(
+					window.ateam.loops,
+					editing,
+					{
+						templateId: editing.templateId ?? "agent-session",
+						name: name.trim(),
+						projectId,
+						...scheduleInput(),
+						enabled: editing.enabled,
+						config: {
+							prompt: prompt.trim(),
+							agentId,
+							...(effortBlockedBy === null && effort ? { effort } : {}),
+							followUp: followUpBlockedBy === null ? followUp.trim() : "",
+							yolo: autoBlockedBy === null ? yolo : false,
+						},
+					},
+					// "Local" means nothing to an agent on a box reading the notes.
+					{ from: machineName(fromAlias), to: machineName(ownerAlias) },
+					{ notes: notesStuckOn === undefined },
+				);
+			} else if (editing) {
 				await window.ateam.loops.update({
 					id: editing.id,
 					name: name.trim(),
@@ -237,6 +293,7 @@ export function LoopForm({
 					config: {
 						prompt: prompt.trim(),
 						agentId,
+						...(effortBlockedBy === null ? { effort } : {}),
 						followUp: followUpBlockedBy === null ? followUp.trim() : "",
 						yolo: autoBlockedBy === null ? yolo : false,
 					},
@@ -252,12 +309,13 @@ export function LoopForm({
 					config: {
 						prompt: prompt.trim(),
 						agentId,
+						...(effortBlockedBy === null && effort ? { effort } : {}),
 						followUp: followUpBlockedBy === null ? followUp.trim() : "",
 						yolo: autoBlockedBy === null ? yolo : false,
 					},
 				});
 			}
-			onSaved();
+			onSaved({ name: name.trim() });
 		} catch (e) {
 			setError(e instanceof Error ? e.message : String(e));
 		} finally {
@@ -280,7 +338,7 @@ export function LoopForm({
 	// are the engines holding this repo, one per alias.
 	const envOptions: EnvOption[] = members.map((m) => ({
 		alias: m.alias,
-		label: aliasLabel(m.alias),
+		label: boxNameOf(m.alias),
 		disabled: false,
 		// Surface a skewed box on the pill itself, like the composer does — the
 		// feature gates below read off the same engine.
@@ -343,21 +401,16 @@ export function LoopForm({
 							alias={ownerAlias}
 							onInstallAgent={onInstallAgent}
 						/>
-						{editing ? (
-							<span
-								className="comp-env-fixed"
-								title="Fixed at creation — delete and recreate to move a loop"
-							>
-								{ownerAlias === null ? (
-									<Laptop size={14} strokeWidth={1.75} />
-								) : (
-									<Server size={14} strokeWidth={1.75} />
-								)}
-								<span>{aliasLabel(ownerAlias)}</span>
-							</span>
-						) : (
-							<EnvironmentPicker environments={envOptions} value={ownerAlias} onChange={pickEnv} />
+						{effortBlockedBy === null && (
+							<EffortPicker
+								projectId={projectId}
+								agentId={agentId}
+								loopId={editing?.id}
+								value={effort}
+								onChange={setEffort}
+							/>
 						)}
+						<EnvironmentPicker environments={envOptions} value={ownerAlias} onChange={pickEnv} />
 						<SchedulePicker
 							value={schedule}
 							onChange={setSchedule}
@@ -425,6 +478,32 @@ export function LoopForm({
 							</button>
 						</span>
 					</div>
+					{moving && (
+						<div className="loop-move-note">
+							{notesStuckOn === undefined
+								? `Saving moves this loop and its notes to ${boxNameOf(ownerAlias)}.`
+								: `Saving moves this loop to ${boxNameOf(ownerAlias)}, without its notes: ${boxNameOf(notesStuckOn)} runs Ateam v${envProtocol[notesStuckOn]}, and moving them needs v${FEATURE_MIN_VERSION.loopMoves} at both ends.`}
+							{/* A loop that never ran where it is has no task there to leave. */}
+							{editing?.taskId &&
+								(tooOldToMove(fromAlias)
+									? ` Its task stays on ${boxNameOf(fromAlias)}; the next run starts a new one on ${boxNameOf(ownerAlias)}.`
+									: ` Its task on ${boxNameOf(fromAlias)} is archived, worktree and all; the next run starts a new one on ${boxNameOf(ownerAlias)}.`)}
+							{runGoing && (
+								<div className="loop-move-warn">
+									<AlertTriangle size={12} /> Its last run on {boxNameOf(fromAlias)} hasn't
+									finished. Saving doesn't stop it: it keeps going there, and notes it writes after
+									you save stay there.
+								</div>
+							)}
+						</div>
+					)}
+					{calendarBlocked && (
+						<div className="loop-stat err">
+							<AlertTriangle size={13} /> {boxNameOf(ownerAlias)} runs Ateam v{scheduleBlockedBy},
+							too old for this schedule (needs v{FEATURE_MIN_VERSION.loopSchedules}). Pick an
+							interval, or update the box.
+						</div>
+					)}
 					{error && (
 						<div className="loop-stat err">
 							<AlertTriangle size={13} /> {error}
@@ -465,6 +544,7 @@ export function LoopsPanel({
 	/** Open the edit dialog for this loop. */
 	onEdit: (id: string) => void;
 }) {
+	const boxNameOf = useBoxName();
 	const [busy, setBusy] = useState<string | null>(null);
 	const [now, setNow] = useState(() => Date.now());
 	// The master switch, `engine.loopsPaused` in settings.json. With settings
@@ -606,7 +686,7 @@ export function LoopsPanel({
 							<span className="loop-tag">
 								{[
 									l.projectId && projectName?.(l.projectId),
-									aliasLabel(memberFor(members, l.projectId)?.alias ?? null),
+									boxNameOf(memberFor(members, l.projectId)?.alias ?? null),
 								]
 									.filter(Boolean)
 									.join(" · ")}

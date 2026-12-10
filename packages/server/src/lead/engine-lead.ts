@@ -16,6 +16,7 @@
 // covers every engine it holds, and cli.ts is the only place that adds it.
 import { existsSync } from "node:fs";
 import {
+	activeLead,
 	LEAD_CH,
 	LEAD_EVENT,
 	LEAD_RPC,
@@ -40,6 +41,7 @@ export const MAX_LEAD_ATTACH_BYTES = 10 * 1024 * 1024;
 const ANSWERS = new Set(["allow", "always", "deny"]);
 
 export interface EngineLeadOptions {
+	role?: () => Promise<import("@ateam/protocol").LeadRole | null>;
 	engine: Pick<Engine, "on">;
 	dispatcher: Pick<Dispatcher, "handle">;
 	/** <data dir>/lead */
@@ -124,6 +126,10 @@ export function engineLead(
 	if (existsSync(opts.dir))
 		void lead().catch((e) => opts.log?.(`[ateam] Lead didn't start: ${(e as Error).message}`));
 
+	const callHolders = new Map<string, number>();
+	// Once a per-call lease is released (from either direct or relayed ingress),
+	// ignore late in-flight heartbeats for that lease until its 90 s TTL passes.
+	const releasedLeases = new Map<string, number>();
 	const str = (v: unknown, what: string): string => {
 		if (typeof v !== "string") throw new Error(`${what} must be text.`);
 		return v;
@@ -136,7 +142,7 @@ export function engineLead(
 			listeners.add(l);
 			return () => listeners.delete(l);
 		},
-		async handle(method, args) {
+		async handle(method, args, callerId) {
 			if (method === LEAD_CH.settings) {
 				if (!opts.preferences) throw new Error("Chat settings are unavailable.");
 				return opts.preferences.snapshot();
@@ -160,8 +166,30 @@ export function engineLead(
 			// Every call but a snapshot is the user doing something in the chat
 			// (the phone reads a snapshot on its own when it opens the chat, and on
 			// every connect for the dot on its button).
-			if (method !== LEAD_CH.snapshot) lastUsedAt = Date.now();
 			const l = await lead();
+			if (
+				method === LEAD_CH.send ||
+				method === LEAD_CH.callStart ||
+				method === LEAD_CH.reply ||
+				method === LEAD_CH.answer ||
+				method === LEAD_CH.permission ||
+				method === LEAD_CH.reset ||
+				method === LEAD_CH.react
+			) {
+				const role = await opts.role?.();
+				if (
+					role &&
+					(!role.active ||
+						(role.active === "main" && role.pair.mac) ||
+						role.self !== activeLead(role))
+				)
+					throw new Error(
+						role.active
+							? `The Lead is now on ${activeLead(role)}. Open its chat to send.`
+							: "The active Lead is unknown. Reconnect the fallback.",
+					);
+			}
+			if (method !== LEAD_CH.snapshot) lastUsedAt = Date.now();
 			switch (method) {
 				case LEAD_CH.snapshot: {
 					// A phone asks for the tail of a long conversation, not all of it.
@@ -174,7 +202,11 @@ export function engineLead(
 				}
 				case LEAD_CH.send: {
 					const paths = Array.isArray(args[1]) ? args[1].map(String) : [];
-					return l.send(str(args[0] ?? "", "The message"), paths);
+					return l.send(
+						str(args[0] ?? "", "The message"),
+						paths,
+						args[2] === undefined ? undefined : str(args[2], "The submission ID"),
+					);
 				}
 				case LEAD_CH.interrupt:
 					return l.interrupt();
@@ -202,9 +234,34 @@ export function engineLead(
 				}
 				case LEAD_CH.setAuto:
 					return l.setAuto(args[0] === true);
-				// v32: the desktop is on a voice call with this Lead.
-				case LEAD_CH.callActive:
-					return l.setCall(args[0] === true);
+				// v32: a client (direct or relayed) is on a voice call with this Lead.
+				case LEAD_CH.callActive: {
+					const now = Date.now();
+					for (const [k, exp] of callHolders) if (exp <= now) callHolders.delete(k);
+					for (const [k, exp] of releasedLeases) if (exp <= now) releasedLeases.delete(k);
+					const lease =
+						typeof args[1] === "string" && args[1].trim() ? args[1].trim().slice(0, 128) : null;
+					const holder = lease ? `call:${lease}` : "legacy";
+					if (args[0] === true) {
+						if (lease && releasedLeases.has(holder)) {
+							const until = callHolders.size > 0 ? Math.max(...callHolders.values()) : 0;
+							return l.setCall(until > now, until);
+						}
+						callHolders.set(holder, now + 90_000);
+					} else {
+						callHolders.delete(holder);
+						if (lease) {
+							releasedLeases.delete(holder);
+							releasedLeases.set(holder, now + 90_000);
+							if (releasedLeases.size > 500) {
+								const oldest = releasedLeases.keys().next().value;
+								if (oldest !== undefined) releasedLeases.delete(oldest);
+							}
+						}
+					}
+					const until = callHolders.size > 0 ? Math.max(...callHolders.values()) : 0;
+					return l.setCall(until > now, until);
+				}
 				// v33: a client without its own keys (Ateam Go) calls this Lead:
 				// the box opens the voice session, judges and words replies.
 				case LEAD_CH.callStart:

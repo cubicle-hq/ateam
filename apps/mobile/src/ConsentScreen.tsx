@@ -59,11 +59,11 @@ export function ConsentScreen({
 						/>
 						<Point
 							title="Where it goes"
-							body="Only to the machine you enter on the next screen, over your own private network. Clawnify runs no server in between and receives none of it."
+							body="Only to the machine you choose, over Tailscale or an encrypted SSH connection. Clawnify runs no server in between and receives none of it."
 						/>
 						<Point
 							title="What happens there"
-							body="The AI coding agents you installed on that machine (such as Claude Code or Codex) send your prompts and code to their providers, Anthropic or OpenAI, using the accounts you hold with them and under their privacy policies."
+							body="The AI coding agents you installed on that machine (such as Claude Code, Codex, or Antigravity) send your prompts and code to their providers, such as Anthropic, OpenAI, or Google, using the accounts you hold with them and under their privacy policies."
 						/>
 					</View>
 

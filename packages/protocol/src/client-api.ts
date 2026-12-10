@@ -22,6 +22,7 @@ import type {
 	CredentialsResult,
 	DiffResultDTO,
 	DirListingDTO,
+	FileDelivery,
 	GithubAccessDTO,
 	GithubIssueDTO,
 	GithubIssuesDTO,
@@ -82,7 +83,13 @@ export function serverHandshake(rpc: RpcClient, token?: string): Promise<SystemI
 export function linksClient(rpc: RpcClient) {
 	return {
 		list: () => rpc.call(CH.linksList) as Promise<BoxLinkDTO[]>,
+		remove: (links: { id: string; device: string | null }[]) =>
+			rpc.call(CH.linksRemove, [links]) as Promise<BoxLinkDTO[]>,
 		set: (req: BoxLinksSetDTO) => rpc.call(CH.linksSet, [req]) as Promise<BoxLinkDTO[]>,
+		/** This Mac, by `name`, as a link the box reaches back down this connection (v40). */
+		offer: (name: string) => rpc.call(CH.linksOffer, [{ name }]) as Promise<void>,
+		/** Take that link down again. */
+		withdraw: () => rpc.call(CH.linksWithdraw) as Promise<void>,
 	};
 }
 
@@ -132,7 +139,8 @@ export function leadClient(rpc: RpcClient): LeadClient {
 				: call(LEAD_CH.snapshot)) as Promise<LeadSnapshot>,
 		older: (beforeId, limit) =>
 			call(LEAD_CH.older, beforeId, limit) as Promise<{ items: LeadItem[]; more: boolean }>,
-		send: async (text, files) => void (await call(LEAD_CH.send, text, files ?? [])),
+		send: async (text, files, id) =>
+			void (await call(LEAD_CH.send, text, files ?? [], ...(id ? [id] : []))),
 		attachBytes: (name, base64) => call(LEAD_CH.attachBytes, name, base64) as Promise<LeadFile>,
 		interrupt: async () => void (await call(LEAD_CH.interrupt)),
 		reset: async () => void (await call(LEAD_CH.reset)),
@@ -141,7 +149,8 @@ export function leadClient(rpc: RpcClient): LeadClient {
 		answer: async (input) => void (await call(LEAD_CH.answer, input)),
 		permission: async (id, answer) => void (await call(LEAD_CH.permission, id, answer)),
 		setAuto: async (on) => void (await call(LEAD_CH.setAuto, on)),
-		callActive: async (on) => void (await call(LEAD_CH.callActive, on)),
+		callActive: async (on, lease) =>
+			void (await call(LEAD_CH.callActive, on, ...(lease ? [lease] : []))),
 		callStart: (sdp, input) =>
 			call(LEAD_CH.callStart, sdp, input) as Promise<{ sdp: string; sessionId: string }>,
 		callJudge: (pieces, context, opts) =>
@@ -166,6 +175,7 @@ export interface NativeClientApi {
 	pickFiles(): Promise<string[]>;
 	attachImages(terminalId: string, paths: string[] | null): Promise<AttachDelivery>;
 	attachClipboardImage(terminalId: string): Promise<AttachDelivery>;
+	deliverFiles(terminalId: string, paths: string[]): Promise<FileDelivery>;
 	// Multi-window is a host-OS concern (an engine can't open the client's windows),
 	// so the window surface is client-native too. A single-window client stubs these.
 	openProject(projectId: string): Promise<void>;
@@ -231,6 +241,7 @@ export function buildAteamApi(rpc: RpcClient, native: NativeClientApi): AteamApi
 		},
 		agents: {
 			list: () => call<AgentDTO[]>(CH.agentsList),
+			effort: (input) => call(CH.agentsEffort, [input]),
 			install: (input) => call<InstallAgentDTO>(CH.agentsInstall, [input]),
 		},
 		settings: {
@@ -253,6 +264,8 @@ export function buildAteamApi(rpc: RpcClient, native: NativeClientApi): AteamApi
 			install: (taskId) => call<void>(CH.editorInstall, [taskId]),
 		},
 		browser: {
+			selectSession: (taskId, terminalId, target) =>
+				call<void>(CH.browserSessionSelect, [taskId, terminalId, target]),
 			view:
 				native.browserView ??
 				(() => Promise.reject(new Error("This client has no browser surface."))),
@@ -276,11 +289,12 @@ export function buildAteamApi(rpc: RpcClient, native: NativeClientApi): AteamApi
 			templates: () => call<LoopTemplateDTO[]>(CH.loopsTemplates),
 			create: (input: CreateLoopInput) => call<LoopDTO[]>(CH.loopsCreate, [input]),
 			update: (input: UpdateLoopInput) => call<LoopDTO[]>(CH.loopsUpdate, [input]),
-			remove: (id) => call<LoopDTO[]>(CH.loopsDelete, [id]),
+			remove: (id, opts) => call<LoopDTO[]>(CH.loopsDelete, opts ? [id, opts] : [id]),
+			state: (id) => call<string | null>(CH.loopsState, [id]),
 			onUpdated: (cb) => rpc.on("loopsUpdated", (p) => cb(p as LoopDTO[])),
 		},
 		pty: {
-			spawnAgent: (input) => call<{ terminalId: string }>(CH.ptySpawnAgent, [input]),
+			spawnAgent: (input) => call(CH.ptySpawnAgent, [input]),
 			spawnShell: (input) => call<{ terminalId: string }>(CH.ptySpawnShell, [input]),
 			boxShell: () => call<{ terminalId: string }>(CH.ptyBoxShell, []),
 			// Fire-and-forget in the API; over RPC each still gets a (tiny) ack frame.
@@ -309,6 +323,7 @@ export function buildAteamApi(rpc: RpcClient, native: NativeClientApi): AteamApi
 			pickFiles: native.pickFiles,
 			attachImages: native.attachImages,
 			attachClipboardImage: native.attachClipboardImage,
+			deliverFiles: native.deliverFiles,
 			writeImageBytes: (base64, ext) => call<string>(CH.utilWriteImageBytes, [base64, ext]),
 		},
 	};

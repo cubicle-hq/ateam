@@ -93,8 +93,6 @@ function fixture() {
 		id: "b1",
 		name: environmentBoxName(project),
 		state: "running",
-		privateIp: "10.0.0.2",
-		ssh: { ready: true, reason: null },
 	};
 	let captureFails = false;
 	const images = createProjectImages({

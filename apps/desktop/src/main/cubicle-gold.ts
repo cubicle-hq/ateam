@@ -3,7 +3,10 @@ import { getAgent } from "@ateam/agents";
 import type { CubicleImageStatus, CubicleImageStep } from "../shared/host";
 import type { Cubicle } from "./cubicle";
 
-const agents = ["claude", "codex", "opencode"].map((id) => {
+import { prepareOpenCode } from "./cubicle-agent";
+import { prepareDesktopViewer } from "./cubicle-desktop";
+
+const agents = ["claude", "codex"].map((id) => {
 	const agent = getAgent(id);
 	if (!agent?.install) throw new Error(`Missing installer for ${id}.`);
 	return { label: agent.label, bin: agent.bin, install: agent.install };
@@ -26,16 +29,6 @@ for bin in node npm npx; do
 done
 /usr/local/bin/node --version
 /usr/local/bin/npm --version`;
-
-// Warm system packages without generating a Chrome profile, VNC password or pairing token.
-const desktopPackages = `set -eu
-sudo -n apt-get update -qq
-tmp=$(mktemp -d)
-trap 'rm -rf -- "$tmp"' EXIT
-chmod 755 "$tmp"
-curl -fsSL -o "$tmp/chrome.deb" https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
-sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-  xvfb openbox xfdesktop4 xfce4-panel xfconf dbus-daemon x11vnc novnc websockify fonts-noto-color-emoji "$tmp/chrome.deb"`;
 
 interface ImageDependencies {
 	cubicle: Pick<
@@ -70,8 +63,9 @@ export function createCubicleImageCache({
 				runtimeVersion,
 				nodeToolchain,
 				agents,
-				desktopPackages,
 				installWallpaper,
+				prepareDesktopViewer,
+				prepareOpenCode,
 			]),
 		)
 		.digest("hex")
@@ -143,9 +137,10 @@ bash -lc 'command -v ${agent.bin}'`,
 					);
 				}
 				assertConnection();
-				progress("runtime", "Installing Chrome and the desktop packages");
-				await remote(alias, desktopPackages);
-				assertConnection();
+				progress("runtime", "Installing OpenCode");
+				await remote(alias, prepareOpenCode);
+				progress("runtime", "Preparing the Debian desktop viewer");
+				await remote(alias, prepareDesktopViewer);
 				await remote(alias, installWallpaper);
 				assertConnection();
 				progress("snapshot", "Stopping the builder and saving its disk");

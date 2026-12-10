@@ -10,7 +10,7 @@ export function CubiclePreviewPane({
 	shown,
 }: {
 	taskId: string;
-	port: number;
+	port?: number;
 	/** The pane stays mounted behind its tab, so the app keeps its state while hidden. */
 	shown: boolean;
 }) {
@@ -27,7 +27,11 @@ export function CubiclePreviewPane({
 		const close = (url: string) => void window.ateamHost.closeCubiclePreview(url).catch(() => {});
 		setPage(null);
 		setError(null);
-		void window.ateamHost.openCubiclePreview(request.taskId, request.port).then(
+		const opening =
+			request.port === undefined
+				? window.ateamHost.openCubicleDesktop(request.taskId)
+				: window.ateamHost.openCubiclePreview(request.taskId, request.port);
+		void opening.then(
 			(view) => {
 				if (cancelled) close(view.url);
 				else {
@@ -49,7 +53,11 @@ export function CubiclePreviewPane({
 		if (!webview) return;
 		const failed = (event: DidFailLoadEvent) => {
 			if (event.isMainFrame && event.errorCode !== -3)
-				setError(`Could not load port ${port}. Check that the app is serving HTTP on the Box.`);
+				setError(
+					port === undefined
+						? "Could not load the Debian desktop."
+						: `Could not load port ${port}. Check that the app is serving HTTP on the Box.`,
+				);
 		};
 		webview.addEventListener("did-fail-load", failed);
 		return () => {
@@ -61,7 +69,9 @@ export function CubiclePreviewPane({
 		<div className="editor-wrap flex-col" style={{ display: shown ? "flex" : "none" }}>
 			<div className="flex items-center gap-2 border-b border-border px-3 py-2 text-sm">
 				<Globe size={16} aria-hidden="true" />
-				<span className="mr-auto">Preview · Port {port}</span>
+				<span className="mr-auto">
+					{port === undefined ? "Debian desktop" : `Preview · Port ${port}`}
+				</span>
 				<IconButton
 					icon={RefreshCw}
 					label="Reload preview"
@@ -79,11 +89,13 @@ export function CubiclePreviewPane({
 					style: { display: error ? "none" : "flex" },
 					src: page.url,
 					partition: "ateam-cubicle-previews",
-					"aria-label": `App on port ${port}`,
+					"aria-label": port === undefined ? "Debian desktop" : `App on port ${port}`,
 				})}
 			{(!page || error) && (
 				<div className="m-auto flex flex-col items-center gap-2 p-4 text-center text-sm text-muted-foreground">
-					<output>{error ?? `Opening port ${port}…`}</output>
+					<output>
+						{error ?? (port === undefined ? "Connecting to the desktop…" : `Opening port ${port}…`)}
+					</output>
 					{error && (
 						<Button size="sm" variant="secondary" onClick={retry}>
 							Retry

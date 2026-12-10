@@ -1,4 +1,11 @@
-import type { AgentDTO } from "@ateam/protocol";
+import type { HostStatus } from "../../../shared/host";
+import {
+	type AgentDTO,
+	boxSupports,
+	type BoxWake,
+	type Effort,
+	type EngineMember,
+} from "@ateam/protocol";
 import { ArrowUp, Paperclip, Plus, X, Zap } from "lucide-react";
 import { type ReactNode, useEffect, useState } from "react";
 import {
@@ -8,6 +15,7 @@ import {
 } from "../../../shared/host";
 import { titleFromPrompt } from "../titleFromPrompt";
 import { AgentPicker } from "./AgentPicker";
+import { EffortPicker } from "./EffortPicker";
 import { EnvironmentPicker, type EnvOption } from "./EnvironmentPicker";
 
 /** localStorage keys of the coding agent and Auto mode last picked for a new task. */
@@ -52,6 +60,7 @@ export function PromptComposer({
 	sessionAlias,
 	defaultAgentId,
 	initialYolo,
+	initialEffort,
 	initialName = "",
 	initialPrompt = "",
 	initialFiles = [],
@@ -61,6 +70,10 @@ export function PromptComposer({
 	environments = [],
 	sandboxProjectId,
 	envAgents,
+	effortMembers,
+	onAdd,
+	onInstall,
+	onForget,
 	onInstallAgent,
 	onClose,
 	onCreate,
@@ -75,6 +88,8 @@ export function PromptComposer({
 	/** Start Auto mode on or off instead of as last picked, e.g. off for an
 	 *  agent's proposal, which may only suggest it. */
 	initialYolo?: boolean;
+	initialEffort?: Effort;
+	effortMembers?: EngineMember[];
 	initialName?: string;
 	initialPrompt?: string;
 	/** Paths to start attached, e.g. files dropped on a project in the sidebar. */
@@ -96,6 +111,11 @@ export function PromptComposer({
 	 *  Mac). Lets the agent picker offer only what the chosen environment can run. */
 	envAgents: Record<string, string[]>;
 	/** Install a coding agent's CLI on the selected environment; returns the login step. */
+	onAdd?: (endpoint: string, wake: BoxWake | null, code?: string) => Promise<void>;
+	/** Set up a fresh box over SSH (install engine + connect) from the picker. */
+	onInstall?: (dest: string, onLog: (chunk: string) => void) => Promise<HostStatus>;
+	/** Remove a box from the picker's list (disconnecting it first if connected). */
+	onForget?: (alias: string) => Promise<void>;
 	onInstallAgent?: (alias: string | null, agentId: string) => Promise<{ loginCommand?: string }>;
 	onClose: () => void;
 	onCreate: (input: {
@@ -105,6 +125,7 @@ export function PromptComposer({
 		nameAuto: boolean;
 		prompt: string;
 		agentId: string;
+		effort?: Effort;
 		yolo: boolean;
 		files: string[];
 		alias: string | null;
@@ -166,9 +187,7 @@ export function PromptComposer({
 		};
 	}, [session]);
 	const staying = !session && !(mods.shift && (mods.cmd || overGo));
-	// Remember the last-picked environment across tasks (and app restarts) so it isn't
-	// re-selected every time; fall back to the first runnable one (Local, unless the repo
-	// isn't here) when nothing valid is saved for this project. "__local__" = the Mac.
+	// Each new local task starts in its own sandbox. Remote-only projects remember their destination.
 	const [pickedAlias, setAliasState] = useState<string | null>(() => {
 		// A session runs where its task already is; only a new task gets a choice.
 		if (session) return sessionAlias ?? null;
@@ -177,6 +196,8 @@ export function PromptComposer({
 			environments.some((e) => e.alias === initialAlias && !e.disabled)
 		)
 			return initialAlias;
+		if (environments.some((e) => e.alias === NEW_CUBICLE_SANDBOX && !e.disabled))
+			return NEW_CUBICLE_SANDBOX;
 		const saved = localStorage.getItem("ateam.runOn");
 		const savedAlias = saved === "__local__" ? null : saved;
 		const usable =
@@ -210,6 +231,12 @@ export function PromptComposer({
 		availOnEnv && !availOnEnv.includes(chosenAgent)
 			? (agents.find((a) => availOnEnv.includes(a.id))?.id ?? chosenAgent)
 			: chosenAgent;
+	const [effort, setEffort] = useState<Effort | null>(initialEffort ?? null);
+	const engineSkew = environments.find((environment) => environment.alias === alias)?.skew;
+	const effortProjectId =
+		engineSkew !== undefined && !boxSupports("agentEffort", engineSkew)
+			? undefined
+			: effortMembers?.find((member) => member.alias === alias)?.projectId;
 
 	// A session has no name to fall back on — it needs something to say.
 	// A file still being saved isn't in `files` yet: a quick ⌘⏎ would start the agent without it.
@@ -298,6 +325,7 @@ export function PromptComposer({
 			nameAuto: !name.trim(),
 			prompt: prompt.trim(),
 			agentId,
+			...(!session && effort ? { effort } : {}),
 			yolo,
 			files,
 			alias,
@@ -400,7 +428,22 @@ export function PromptComposer({
 						onInstallAgent={onInstallAgent}
 					/>
 					{!session && (
-						<EnvironmentPicker environments={environments} value={alias} onChange={setAlias} />
+						<EffortPicker
+							projectId={isAvail(agentId) ? effortProjectId : undefined}
+							agentId={agentId}
+							value={effort}
+							onChange={setEffort}
+						/>
+					)}
+					{!session && (
+						<EnvironmentPicker
+							environments={environments}
+							value={alias}
+							onChange={setAlias}
+							onAdd={onAdd}
+							onInstall={onInstall}
+							onForget={onForget}
+						/>
 					)}
 					<button
 						type="button"
@@ -504,10 +547,10 @@ function CubicleProjectLine({
 		action = "Update environment";
 	} else if (status.environment) {
 		text =
-			"The project environment has no saved image yet. This sandbox sets the project up itself.";
+			"Tasks use the project’s golden sandbox until you save this environment.";
 		action = "Open environment";
 	} else {
-		text = "No project image yet. This sandbox sets the project up itself, which is slower.";
+		text = "Each new task forks this project’s golden sandbox.";
 		action = "Set up project environment";
 	}
 	return (

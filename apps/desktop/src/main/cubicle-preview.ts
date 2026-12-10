@@ -11,6 +11,8 @@ ss -H -ltnp4 && printf 'IPv6\\n' && ss -H -ltnp6`;
 const servicePorts = new Set([
 	22,
 	5900,
+	15901,
+	16081,
 	DEFAULT_BROWSER_VIEW_PORT,
 	DEFAULT_EDITOR_PORT,
 	8787,

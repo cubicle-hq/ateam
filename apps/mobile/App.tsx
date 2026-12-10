@@ -1,5 +1,5 @@
 // Ateam mobile: a thin remote for the boxes running the Ateam engine. The phone
-// opens a WebSocket to each saved box's opt-in `ateam` WS listener (over Tailscale),
+// opens a tailnet WebSocket or native SSH channel to each saved box,
 // handshakes, and drives the SAME engines the desktop does via the shared
 // @ateam/protocol contract (see src/connection.ts). Every box is on one LIVE board
 // at once, as on the desktop (src/fleet.ts); the composer creates + launches tasks
@@ -7,8 +7,7 @@
 //
 // Theme = Ateam's real tokens (apps/desktop/src/renderer/src/index.css): near-black
 // #0c0c0e canvas, ink/white for the primary action and every highlight (no accent
-// hue), amber/blue/green status. Connection = ALWAYS a WebSocket to a Tailscale address (RN can't spawn
-// ssh; WireGuard is the auth boundary).
+// hue), amber/blue/green status. Transport and authentication live in src/connection.ts.
 import type {
 	AgentDTO,
 	AteamApi,
@@ -28,13 +27,17 @@ import {
 	buildAteamApi,
 	CH,
 	clientBelowFloor,
+	effortLabel,
 	filled,
 	type InputValues,
 	type InstallableAgent,
 	inputsAt,
+	LEAD_ROLE,
 	NEEDS_PAIRING,
+	OFFLINE_ERROR,
 	PROTOCOL_VERSION,
 	providerById,
+	sidebarTileOrder,
 	unifyProjects,
 	WAKE_PROVIDERS,
 	type WakeAdapter,
@@ -47,10 +50,14 @@ import {
 	ActionSheetIOS,
 	ActivityIndicator,
 	Alert,
+	Animated,
 	AppState,
+	Easing,
+	Keyboard,
 	KeyboardAvoidingView,
 	Linking,
 	Modal,
+	PanResponder,
 	Platform,
 	Pressable,
 	ScrollView,
@@ -62,9 +69,10 @@ import {
 	useWindowDimensions,
 	View,
 } from "react-native";
+import { sshAvailable, sshNative } from "./modules/expo-ssh/src";
 import { AgentIcon } from "./src/AgentIcon";
 import { AiKeysScreen } from "./src/AiKeysScreen";
-import { filesToBox } from "./src/attach";
+import { AttachmentSheetHost, filesToBox } from "./src/attach";
 import { BoxesScreen } from "./src/BoxesScreen";
 import { BoxSettingsScreen } from "./src/BoxSettingsScreen";
 import { BoxTerminalScreen } from "./src/BoxTerminalScreen";
@@ -75,6 +83,8 @@ import {
 	boxKey,
 	boxTitle,
 	cantWakeReason,
+	droppedIdentities,
+	fleetHealth,
 	leadBoxOf,
 	leadFirst,
 	NEW_LINK,
@@ -84,34 +94,63 @@ import {
 	touchBox,
 	withReportedProvider,
 } from "./src/boxes";
-import { Composer, type ComposerSubmit, type RunOn } from "./src/Composer";
+import { Composer, ComposerSnack, type ComposerSubmit, type RunOn } from "./src/Composer";
 import { ConsentScreen } from "./src/ConsentScreen";
 import { CreateBoxScreen } from "./src/CreateBoxScreen";
-import { connect, mobileNative, redeemPairing } from "./src/connection";
+import { connLog } from "./src/conn-log";
+import {
+	type Connection,
+	connect,
+	mobileNative,
+	RPC_CLOSED,
+	redeemPairing,
+} from "./src/connection";
 import { DotfilesScreen } from "./src/DotfilesScreen";
 import { demoConnection } from "./src/demo";
 import { FinishSetupScreen } from "./src/FinishSetupScreen";
 import { type Board, createFleet, type Fleet, pickProject } from "./src/fleet";
 import { GetStartedScreen } from "./src/GetStartedScreen";
 import { GithubAccessScreen } from "./src/GithubAccessScreen";
-import { HomeScreen, type ProjectRow, placeText, type TaskPlace } from "./src/HomeScreen";
+import { GlassPill } from "./src/GlassPill";
+import {
+	HomeScreen,
+	type ProjectRow,
+	placeText,
+	type TaskPlace,
+	useSidebarTasks,
+} from "./src/HomeScreen";
 import { LeadScreen } from "./src/LeadScreen";
 import { type LoopDraft, LoopForm, LoopsScreen } from "./src/LoopsScreen";
-import type { LeadBadge } from "./src/lead-badge";
+import {
+	type LeadBadge,
+	questionSnack,
+	unannouncedQuestions,
+	withQuestions,
+} from "./src/lead-badge";
 import { leadCall, setCallTarget, useLeadCall } from "./src/lead-call";
 import { createLinks, type LinkDeps, type Waker } from "./src/links";
 import { MissionScreen, type MissionViewState } from "./src/MissionScreen";
+import { mainChatClient } from "./src/main-chat";
 import { NativeTerminalScreen, ReconnectingTerminal } from "./src/NativeTerminalScreen";
+import { PairSheet } from "./src/PairSheet";
 import { ProjectBrowser } from "./src/ProjectBrowser";
+import { ProjectSwitcher } from "./src/ProjectSwitcher";
 import { type ProposalItem, ProposalSheet } from "./src/ProposalSheet";
 import { ProviderIcon } from "./src/ProviderIcon";
-import { pairTarget, parsePairLinks } from "./src/pair-link";
+import { type PairLink, pairTarget, parsePairLinks } from "./src/pair-link";
+import type { SSHSetup } from "./src/provider-setup";
 import { ScanQrIcon } from "./src/ScanQrIcon";
-import { useScrollFade } from "./src/scroll-fade";
+import { emptySSHForm, SSHFields, type SSHForm, savedSSHForm, saveSSHForm } from "./src/SSHFields";
+import { SSHPreview } from "./src/SSHPreview";
+import { type SwipeAction, SwipeActions, swipeAccessibility } from "./src/SwipeActions";
+import { prepareSSH } from "./src/ssh";
+import { parseSSHLink } from "./src/ssh-link";
 import {
+	loadAllProjects,
 	loadBoards,
 	loadBoxes,
 	loadBoxToken,
+	loadConnLog,
 	loadConsent,
 	loadDismissedSkew,
 	loadLeadBox,
@@ -120,11 +159,14 @@ import {
 	loadRunOn,
 	loadSelectedProject,
 	loadSidebarCollapsed,
+	loadTaskPreferences,
 	removeBoard,
 	type SavedConnection,
+	saveAllProjects,
 	saveBoard,
 	saveBoxes,
 	saveBoxToken,
+	saveConnLog,
 	saveConsent,
 	saveDismissedSkew,
 	saveLeadBox,
@@ -133,13 +175,18 @@ import {
 	saveRunOn,
 	saveSelectedProject,
 	saveSidebarCollapsed,
+	saveTaskAgent,
+	saveTaskAuto,
 } from "./src/storage";
-import { type Tab, TabStrip } from "./src/TabStrip";
+import { TAB_PILL_HEIGHT, type Tab, TabIcon, TabStrip } from "./src/TabStrip";
 import { TerminalScreen } from "./src/TerminalScreen";
-import { STATUS_BAR, TopFade } from "./src/TopFade";
-import { sortTasks } from "./src/task-order";
+import { BottomFade, STATUS_BAR, TopFade } from "./src/TopFade";
+import { taskSwipeActions } from "./src/task-actions";
+import { type TaskPreferences, taskAgentOnBox } from "./src/task-preferences";
 import { useBoxCreation } from "./src/useBoxCreation";
+import { KEYBOARD_EASING, useKeyboardHeight } from "./src/useKeyboardVisible";
 import { useLeadBadge } from "./src/useLeadBadge";
+import { useLeadRole } from "./src/useLeadRole";
 import { onReminderTap, syncReminders } from "./src/wait-notifications";
 import type { ReminderData } from "./src/wait-reminders";
 
@@ -191,9 +238,6 @@ const SIDEBAR_MIN_WINDOW = 800;
 /** How this phone names itself to a box it pairs with. */
 const PHONE_LABEL = Platform.OS === "ios" ? "iPhone" : "Phone";
 
-/** A box's key (boxKey) from the `ws://host:port` URL it is dialled at. */
-const keyOfUrl = (url: string) => url.replace(/^wss?:\/\//, "").toLowerCase();
-
 function taskNote(t: TaskDTO): string {
 	if (t.column === "needs_attention") return "awaiting your input";
 	if (t.agentStatus === "running") return "running";
@@ -232,7 +276,8 @@ function Badge({ children, tint }: { children: string; tint: string }) {
 }
 
 function AgentTag({ agent }: { agent: string }) {
-	const known = agent === "claude" || agent === "codex" || agent === "opencode";
+	const known =
+		agent === "claude" || agent === "codex" || agent === "opencode" || agent === "antigravity";
 	return (
 		<View style={styles.agentTag}>
 			{known ? (
@@ -248,17 +293,33 @@ function TaskCard({
 	task,
 	tint,
 	place,
+	projectName,
 	onOpen,
+	actions,
 }: {
 	task: TaskDTO;
 	tint: string;
 	/** Where it runs (src/HomeScreen.tsx TaskPlace). */
 	place: TaskPlace;
+	/** Owning project name, shown while browsing All projects. */
+	projectName?: string | null;
 	onOpen: () => void;
+	/** Its swipe actions, offered to VoiceOver here (the swipe itself wraps the card). */
+	actions: SwipeAction[];
 }) {
 	const where = placeText(place);
+	const a11y = swipeAccessibility(actions);
 	return (
-		<Pressable style={[styles.card, place.away && styles.cardAway]} onPress={onOpen} hitSlop={2}>
+		<Pressable
+			style={[styles.card, place.away && styles.cardAway]}
+			onPress={onOpen}
+			hitSlop={2}
+			accessibilityRole="button"
+			accessibilityActions={actions.length ? a11y.accessibilityActions : undefined}
+			onAccessibilityAction={
+				actions.length ? (e) => a11y.onAccessibilityAction(e, onOpen) : undefined
+			}
+		>
 			<View style={styles.cardTop}>
 				<AgentTag agent={task.agentId ?? "·"} />
 				<Text style={styles.cardName} numberOfLines={2}>
@@ -268,6 +329,7 @@ function TaskCard({
 			{/* No branch chip: the branch is the name as a slug. */}
 			<View style={styles.cardMeta}>
 				<Badge tint={tint}>{taskNote(task)}</Badge>
+				{projectName ? <Badge tint={C.muted}>{projectName}</Badge> : null}
 				{where ? <Badge tint={C.muted}>{where}</Badge> : null}
 			</View>
 		</Pressable>
@@ -347,6 +409,9 @@ function savedFlags(def: ProviderDefinition, account: InputValues): Record<strin
 }
 
 function ConnectionScreen({
+	sshForm,
+	onSSHChange,
+	sshSetup,
 	host,
 	port,
 	setHost,
@@ -355,7 +420,6 @@ function ConnectionScreen({
 	onBackToList,
 	backLabel,
 	canDisconnect,
-	onCreate,
 	editing,
 	onDisconnect,
 	onDemo,
@@ -374,11 +438,20 @@ function ConnectionScreen({
 	alwaysOn,
 	onAlwaysOn,
 	onScan,
+	pairingBox,
+	onPairInline,
 	scanner,
 }: {
-	/** Add a box by scanning the pairing code a Mac shows (not while editing one). */
+	sshForm: SSHForm;
+	onSSHChange: (value: SSHForm) => void;
+	/** A machine made at a provider (Create a box): its host and password, as it says. */
+	sshSetup: SSHSetup | null;
+	/** Scan a pairing QR from the inline NEEDS_PAIRING card (not while editing). */
 	onScan: (() => void) | null;
-	/** The scanner, while it is open (App's). */
+	/** Set when tapping Connect hit NEEDS_PAIRING: asks for the 8-char code inline. */
+	pairingBox: SavedConnection | null;
+	onPairInline: ((code: string) => Promise<void>) | null;
+	/** The scanner / pairing sheet overlays (App's). */
 	scanner: ReactNode;
 	host: string;
 	port: string;
@@ -403,13 +476,11 @@ function ConnectionScreen({
 	alwaysOn: boolean;
 	onAlwaysOn: (on: boolean) => void;
 	onConnect: () => void;
-	/** Back to the Boxes list (src/BoxesScreen.tsx), or Get started with no box yet. */
+	/** Back to the screen that opened this form. */
 	onBackToList: () => void;
 	backLabel: string;
 	/** No box is saved and the demo is connected: Disconnect leaves it. */
 	canDisconnect: boolean;
-	/** Create a box on Hetzner instead (not while editing one). */
-	onCreate: (() => void) | null;
 	/** Editing a saved box rather than adding one. */
 	editing: boolean;
 	onDisconnect: () => void;
@@ -419,7 +490,33 @@ function ConnectionScreen({
 	error: string | null;
 }) {
 	const [picking, setPicking] = useState(false);
+	const [showWake, setShowWake] = useState(() => Boolean(providerId || notice));
+	const [pairCode, setPairCode] = useState("");
+	const [pairingBusy, setPairingBusy] = useState(false);
+	const [pairError, setPairError] = useState<string | null>(null);
+	const [lastPairingBox, setLastPairingBox] = useState(pairingBox);
+	if (lastPairingBox !== pairingBox) {
+		setLastPairingBox(pairingBox);
+		setPairCode("");
+		setPairError(null);
+	}
 	const [drafts, setDrafts] = useState<InputValues>({});
+	useEffect(() => {
+		if (providerId || notice) setShowWake(true);
+	}, [providerId, notice]);
+	const submitInlinePair = async () => {
+		if (!onPairInline || !pairCode.trim() || pairingBusy) return;
+		setPairingBusy(true);
+		setPairError(null);
+		try {
+			await onPairInline(pairCode);
+			setPairCode("");
+		} catch (e) {
+			setPairError(e instanceof Error ? e.message : String(e));
+		} finally {
+			setPairingBusy(false);
+		}
+	};
 	const def = WAKE_PROVIDERS.find((p) => p.id === providerId) ?? null;
 	const boxInputs = def ? inputsAt(def, "box") : [];
 	const accountInputs = def ? inputsAt(def, "account") : [];
@@ -445,14 +542,14 @@ function ConnectionScreen({
 				</Pressable>
 				{/* The desktop's words for the same thing (EnvironmentPicker.tsx). */}
 				<Text style={styles.navTitle} numberOfLines={1}>
-					{editing ? "Edit box" : "Add a Tailscale box"}
+					{editing ? "Edit box" : "Connect a box"}
 				</Text>
 				<View style={styles.spacer} />
 				<Pressable
 					style={[styles.connectBtn, connecting && styles.connectBtnBusy]}
 					onPress={onConnect}
 					disabled={connecting}
-					hitSlop={6}
+					hitSlop={12}
 				>
 					{connecting ? (
 						<ActivityIndicator color="#15151a" size="small" />
@@ -462,160 +559,232 @@ function ConnectionScreen({
 				</Pressable>
 			</View>
 
-			<ScrollView contentContainerStyle={styles.formContent} showsVerticalScrollIndicator={false}>
+			<ScrollView
+				contentContainerStyle={styles.formContent}
+				showsVerticalScrollIndicator={false}
+				keyboardShouldPersistTaps="handled"
+			>
 				<View style={styles.contentColumn}>
-					{onScan ? (
-						<Pressable
-							style={[styles.formCard, styles.scanRow]}
-							onPress={onScan}
-							accessibilityRole="button"
-						>
-							<ScanQrIcon size={19} color={C.ink} />
-							<Text style={styles.scanText}>
-								Box private to your devices? Scan the code from Pair a phone on your Mac.
-							</Text>
-						</Pressable>
-					) : null}
-					{onCreate ? (
-						<Pressable
-							style={[styles.formCard, styles.scanRow]}
-							onPress={onCreate}
-							accessibilityRole="button"
-						>
-							<Feather name="server" size={18} color={C.ink} />
-							<Text style={styles.scanText}>No box yet? Create one on Hetzner from here.</Text>
-						</Pressable>
-					) : null}
+					<SSHFields
+						value={sshForm}
+						onChange={onSSHChange}
+						disabled={connecting}
+						password={sshSetup?.password}
+					/>
 					<View style={styles.eyebrowRow}>
 						<View style={[styles.tick, { backgroundColor: C.ink }]} />
 						<Text style={styles.eyebrow}>Box</Text>
 					</View>
 					<View style={styles.formCard}>
 						<Field
-							label="Tailscale IP or host"
+							label={sshForm.enabled ? "SSH host" : "Tailscale IP or host"}
 							value={host}
 							onChangeText={setHost}
-							placeholder="100.x.y.z"
+							placeholder={
+								sshForm.enabled ? (sshSetup?.hostHint ?? "Server IP or hostname") : "100.x.y.z"
+							}
 						/>
 						<Field
 							label="Port"
 							value={port}
 							onChangeText={setPort}
-							placeholder="8787"
+							placeholder={sshForm.enabled ? (sshSetup?.portHint ?? "22") : "8787"}
 							keyboardType="numeric"
+							last
 						/>
-						<Pressable
-							style={styles.fieldRow}
-							onPress={() => setPicking((p) => !p)}
-							hitSlop={4}
-							accessibilityRole="button"
-							accessibilityLabel={`Provider: ${def?.label ?? "None"}`}
-						>
-							<Text style={styles.fieldLabel}>Provider</Text>
-							<Text style={styles.pickerValue}>{def?.label ?? "None"} ›</Text>
-						</Pressable>
 					</View>
 
-					{!picking && def ? (
-						<View style={[styles.formCard, styles.pickerCard]} accessibilityRole="radiogroup">
-							{[
-								{
-									on: true,
-									title: "Always on",
-									hint: "It never sleeps, so nothing needs a key to wake it. Billed around the clock.",
-								},
-								{
-									on: false,
-									title: "Sleeps when idle",
-									hint: `Sleeps when nobody uses it and wakes when you do, with your ${def.label} ${keyLabel}.`,
-								},
-							].map((o, i) => (
-								<Pressable
-									key={o.title}
-									style={[styles.pickerOption, i === 0 && styles.fieldDivider]}
-									onPress={() => onAlwaysOn(o.on)}
-									accessibilityRole="radio"
-									accessibilityState={{ selected: alwaysOn === o.on }}
-								>
-									<View style={styles.pickerText}>
-										<Text style={styles.pickerTitle}>{o.title}</Text>
-										<Text style={styles.pickerHint}>{o.hint}</Text>
-									</View>
-									{alwaysOn === o.on ? <Feather name="check" size={15} color={C.ink} /> : null}
-								</Pressable>
-							))}
+					{connecting ? (
+						<View style={styles.connectingBanner}>
+							<ActivityIndicator size="small" color={C.ink} />
+							<Text style={styles.connectingText}>
+								{waking ? `Waking through ${waking}…` : `Connecting to ${host.trim() || "box"}…`}
+							</Text>
 						</View>
 					) : null}
-					{picking ? (
-						<View style={[styles.formCard, styles.pickerCard]}>
-							{options.map((p, i) => (
+
+					{error ? (
+						<View style={styles.errorBox}>
+							<Text style={styles.errorText}>{error}</Text>
+						</View>
+					) : null}
+
+					{pairingBox && onPairInline ? (
+						<View style={[styles.formCard, styles.inlinePairCard]}>
+							<Text style={styles.pairShortcutTitle}>Enter pairing code</Text>
+							<Text style={styles.pairShortcutSub}>
+								{pairingBox.host} is private. Enter a code from Settings &gt; Boxes &gt; Pair a
+								phone on your Mac (or `ateam pair` on the box).
+							</Text>
+							<View style={styles.inlinePairRow}>
+								<TextInput
+									style={styles.inlinePairInput}
+									value={pairCode}
+									onChangeText={setPairCode}
+									placeholder="XXXX-XXXX"
+									placeholderTextColor={C.faint}
+									autoCapitalize="characters"
+									autoCorrect={false}
+									autoFocus
+									accessibilityLabel="Pairing code"
+								/>
 								<Pressable
-									key={p?.id ?? "none"}
-									style={[styles.pickerOption, i < options.length - 1 && styles.fieldDivider]}
-									onPress={() => {
-										setPicking(false);
-										setDrafts({});
-										onPickProvider(p?.id ?? null);
-									}}
+									style={[
+										styles.connectBtn,
+										(!pairCode.trim() || pairingBusy) && styles.inlinePairOff,
+									]}
+									disabled={!pairCode.trim() || pairingBusy}
+									onPress={() => void submitInlinePair()}
 									accessibilityRole="button"
 								>
-									<ProviderIcon providerId={p?.id} size={30} />
-									<View style={styles.pickerText}>
-										<Text style={styles.pickerTitle}>{p?.label ?? "None"}</Text>
-										<Text style={styles.pickerHint}>
-											{p?.wake?.hint ?? "Connect without waking the box"}
-										</Text>
-									</View>
-									{(p?.id ?? null) === (def?.id ?? null) ? (
-										<Feather name="check" size={15} color={C.ink} />
-									) : null}
+									<Text style={styles.connectBtnText}>{pairingBusy ? "Pairing…" : "Pair"}</Text>
 								</Pressable>
-							))}
-						</View>
-					) : def && inputRows.length > 0 ? (
-						<View style={[styles.formCard, styles.pickerCard]}>
-							{inputRows.map(({ input, value, draft }, i) => (
-								<Field
-									key={input.key}
-									label={input.label}
-									value={value}
-									onChangeText={(t) =>
-										draft ? setDrafts((d) => ({ ...d, [input.key]: t })) : setBoxValue(input.key, t)
-									}
-									placeholder={input.placeholder}
-									secure={input.secret}
-									last={i === inputRows.length - 1}
-								/>
-							))}
+								{onScan ? (
+									<Pressable
+										style={styles.inlineScanBtn}
+										onPress={onScan}
+										accessibilityRole="button"
+										accessibilityLabel="Scan pairing QR"
+									>
+										<ScanQrIcon size={17} color={C.ink} />
+									</Pressable>
+								) : null}
+							</View>
+							{pairError ? <Text style={styles.errorText}>{pairError}</Text> : null}
 						</View>
 					) : null}
-					{!picking && notice ? <Text style={styles.formNotice}>{notice}</Text> : null}
-					{!picking && def && !alwaysOn && accountInputs.length > 0 ? (
-						unsaved.length === 0 ? (
-							<Pressable
-								style={styles.demoBtn}
-								onPress={() => onRemoveAccount(def)}
-								hitSlop={6}
-								accessibilityLabel={`Remove the saved ${def.label} ${keyLabel}`}
-							>
-								<Text style={styles.demoText}>{keyLabel} saved · Remove</Text>
-							</Pressable>
-						) : draftsFilled ? (
-							<Pressable
-								style={styles.demoBtn}
-								onPress={() =>
-									void onSaveAccount(def, drafts).then((ok) => {
-										if (ok) setDrafts({});
-									})
-								}
-								hitSlop={6}
-							>
-								<Text style={styles.demoText}>Save {keyLabel}</Text>
-							</Pressable>
-						) : null
-					) : null}
-					{!picking && !alwaysOn && def?.wake ? (
-						<Text style={styles.formNote}>{def.wake.note}</Text>
+
+					<Pressable
+						style={styles.advancedToggle}
+						onPress={() => setShowWake((v) => !v)}
+						accessibilityRole="button"
+						accessibilityState={{ expanded: showWake }}
+					>
+						<Feather name={showWake ? "chevron-down" : "chevron-right"} size={14} color={C.muted} />
+						<Text style={styles.advancedToggleText}>
+							Wake &amp; sleep options{def ? ` · ${def.label}` : ""}
+						</Text>
+					</Pressable>
+
+					{showWake ? (
+						<>
+							<View style={styles.formCard}>
+								<Pressable
+									style={styles.fieldRow}
+									onPress={() => setPicking((p) => !p)}
+									hitSlop={4}
+									accessibilityRole="button"
+									accessibilityLabel={`Provider: ${def?.label ?? "None"}`}
+								>
+									<Text style={styles.fieldLabel}>Provider</Text>
+									<Text style={styles.pickerValue}>{def?.label ?? "None"} ›</Text>
+								</Pressable>
+							</View>
+
+							{!picking && def ? (
+								<View style={[styles.formCard, styles.pickerCard]} accessibilityRole="radiogroup">
+									{[
+										{
+											on: true,
+											title: "Always on",
+											hint: "It never sleeps, so nothing needs a key to wake it. Billed around the clock.",
+										},
+										{
+											on: false,
+											title: "Sleeps when idle",
+											hint: `Sleeps when idle unless sharing its browser. Wake it with your ${def.label} ${keyLabel}.`,
+										},
+									].map((o, i) => (
+										<Pressable
+											key={o.title}
+											style={[styles.pickerOption, i === 0 && styles.fieldDivider]}
+											onPress={() => onAlwaysOn(o.on)}
+											accessibilityRole="radio"
+											accessibilityState={{ selected: alwaysOn === o.on }}
+										>
+											<View style={styles.pickerText}>
+												<Text style={styles.pickerTitle}>{o.title}</Text>
+												<Text style={styles.pickerHint}>{o.hint}</Text>
+											</View>
+											{alwaysOn === o.on ? <Feather name="check" size={15} color={C.ink} /> : null}
+										</Pressable>
+									))}
+								</View>
+							) : null}
+							{picking ? (
+								<View style={[styles.formCard, styles.pickerCard]}>
+									{options.map((p, i) => (
+										<Pressable
+											key={p?.id ?? "none"}
+											style={[styles.pickerOption, i < options.length - 1 && styles.fieldDivider]}
+											onPress={() => {
+												setPicking(false);
+												setDrafts({});
+												onPickProvider(p?.id ?? null);
+											}}
+											accessibilityRole="button"
+										>
+											<ProviderIcon providerId={p?.id} size={30} />
+											<View style={styles.pickerText}>
+												<Text style={styles.pickerTitle}>{p?.label ?? "None"}</Text>
+												<Text style={styles.pickerHint}>
+													{p?.wake?.hint ?? "Connect without waking the box"}
+												</Text>
+											</View>
+											{(p?.id ?? null) === (def?.id ?? null) ? (
+												<Feather name="check" size={15} color={C.ink} />
+											) : null}
+										</Pressable>
+									))}
+								</View>
+							) : def && inputRows.length > 0 ? (
+								<View style={[styles.formCard, styles.pickerCard]}>
+									{inputRows.map(({ input, value, draft }, i) => (
+										<Field
+											key={input.key}
+											label={input.label}
+											value={value}
+											onChangeText={(t) =>
+												draft
+													? setDrafts((d) => ({ ...d, [input.key]: t }))
+													: setBoxValue(input.key, t)
+											}
+											placeholder={input.placeholder}
+											secure={input.secret}
+											last={i === inputRows.length - 1}
+										/>
+									))}
+								</View>
+							) : null}
+							{!picking && notice ? <Text style={styles.formNotice}>{notice}</Text> : null}
+							{!picking && def && !alwaysOn && accountInputs.length > 0 ? (
+								unsaved.length === 0 ? (
+									<Pressable
+										style={styles.demoBtn}
+										onPress={() => onRemoveAccount(def)}
+										hitSlop={6}
+										accessibilityLabel={`Remove the saved ${def.label} ${keyLabel}`}
+									>
+										<Text style={styles.demoText}>{keyLabel} saved · Remove</Text>
+									</Pressable>
+								) : draftsFilled ? (
+									<Pressable
+										style={styles.demoBtn}
+										onPress={() =>
+											void onSaveAccount(def, drafts).then((ok) => {
+												if (ok) setDrafts({});
+											})
+										}
+										hitSlop={6}
+									>
+										<Text style={styles.demoText}>Save {keyLabel}</Text>
+									</Pressable>
+								) : null
+							) : null}
+							{!picking && !alwaysOn && def?.wake ? (
+								<Text style={styles.formNote}>{def.wake.note}</Text>
+							) : null}
+						</>
 					) : null}
 
 					{waking ? <Text style={styles.formNote}>Waking the box through {waking}…</Text> : null}
@@ -633,12 +802,6 @@ function ConnectionScreen({
 						</Pressable>
 					) : null}
 
-					{error ? (
-						<View style={styles.errorBox}>
-							<Text style={styles.errorText}>{error}</Text>
-						</View>
-					) : null}
-
 					{/* On a phone with no box saved, the demo is all that's connected: this leaves it. */}
 					{canDisconnect ? (
 						<Pressable style={styles.disconnectBtn} onPress={onDisconnect} hitSlop={6}>
@@ -647,9 +810,9 @@ function ConnectionScreen({
 					) : null}
 
 					<Text style={styles.formNote}>
-						The phone reaches Ateam on your box over Tailscale, at the address the box has there. To
-						open that port on a box: Set up phone access on its page in Ateam on a Mac, or run
-						Ateam's installer on it with <Text style={styles.mono}>--tailscale</Text>.
+						{sshForm.enabled
+							? "SSH reaches this box directly and can install Ateam for you. Keep the app open during setup; remote sessions survive a disconnect."
+							: "For Tailscale, use the box’s tailnet address and run Ateam’s installer with --tailscale to enable phone access."}
 					</Text>
 				</View>
 			</ScrollView>
@@ -664,6 +827,7 @@ function ConnectionScreen({
 // 3000) and remembered. See issue #73.
 
 function PreviewModal({
+	ssh,
 	visible,
 	host,
 	port,
@@ -671,6 +835,7 @@ function PreviewModal({
 	onOpen,
 	onClose,
 }: {
+	ssh: boolean;
 	visible: boolean;
 	host: string | null;
 	port: string;
@@ -685,7 +850,9 @@ function PreviewModal({
 				<Pressable style={styles.previewCard} onPress={() => {}}>
 					<Text style={styles.previewTitle}>Open preview</Text>
 					<Text style={styles.previewSub}>
-						Opens a dev server running on the box in your browser, over Tailscale.
+						{ssh
+							? "Opens the box’s dev server here through SSH. Keep Ateam Go in the foreground while viewing it."
+							: "Opens a dev server running on the box in your browser, over Tailscale."}
 					</Text>
 					<View style={styles.previewUrlRow}>
 						<Text style={styles.previewUrlText} numberOfLines={1}>
@@ -708,7 +875,7 @@ function PreviewModal({
 						disabled={!host}
 						hitSlop={6}
 					>
-						<Text style={styles.previewOpenText}>Open in browser</Text>
+						<Text style={styles.previewOpenText}>{ssh ? "Open preview" : "Open in browser"}</Text>
 					</Pressable>
 				</Pressable>
 			</Pressable>
@@ -716,12 +883,13 @@ function PreviewModal({
 	);
 }
 
-// The floating top bar's height before it has measured itself (status bar,
-// the tabs pill and its padding), so the first frame doesn't jump.
-const TOP_INSET_GUESS = STATUS_BAR + 54;
+// The floating top and bottom bars' heights before they measure themselves,
+// so the first frame doesn't jump.
+const TOP_INSET_GUESS = STATUS_BAR + 56;
+const BOTTOM_INSET_GUESS = TAB_PILL_HEIGHT + 36;
 
-// ── Shell — status dot (left) · tab pill (center) · one of Home / Board / Mission
-// Control / Loops below, or the open task's terminal in their place ──
+// ── Shell — status dot (left) · project switcher (center) · Lead chat (right) on top,
+// floating tab pill + new-task bubble at the bottom, and Home / Board / Mission / Loops in between ──
 
 /** A box that runs another Ateam than this app: the banner over the board. */
 interface SkewNotice {
@@ -764,6 +932,12 @@ interface BoxView {
 	wakeError: string | null;
 }
 
+/** The open task's box. */
+interface OpenTaskView extends BoxView {
+	/** Its name, for the terminal's bar; null with a single box, as on the rows. */
+	box: string | null;
+}
+
 /** The box terminal: one box's shell, outside every project. */
 interface BoxTerminalView extends BoxView {
 	title: string;
@@ -776,14 +950,99 @@ interface BoxTerminalView extends BoxView {
 	onRan: () => void;
 }
 
+const EDGE_SWIPE_ZONE = 36;
+
+/** iOS-style left-edge swipe right to dismiss a covering screen (Lead chat). */
+function EdgeSwipeDismiss({
+	leftOffset = 0,
+	onDismiss,
+	children,
+}: {
+	/** X offset of this container's left edge in window coordinates (sidebar width on iPad). */
+	leftOffset?: number;
+	onDismiss: () => void;
+	children: ReactNode;
+}) {
+	const x = useRef(new Animated.Value(0)).current;
+	const widthRef = useRef(360);
+	const leftRef = useRef(leftOffset);
+	leftRef.current = leftOffset;
+	const dismissRef = useRef(onDismiss);
+	dismissRef.current = onDismiss;
+	const closing = useRef(false);
+
+	const pan = useRef(
+		PanResponder.create({
+			onMoveShouldSetPanResponderCapture: (_, g) =>
+				!closing.current &&
+				g.x0 - leftRef.current <= EDGE_SWIPE_ZONE &&
+				g.dx > 10 &&
+				g.dx > Math.abs(g.dy) * 1.3,
+			onPanResponderTerminationRequest: () => false,
+			onPanResponderGrant: () => {
+				Keyboard.dismiss();
+			},
+			onPanResponderMove: (_, g) => {
+				x.setValue(Math.max(0, g.dx));
+			},
+			onPanResponderRelease: (_, g) => {
+				const w = Math.max(200, widthRef.current);
+				if (g.dx > w * 0.28 || g.vx > 0.5) {
+					closing.current = true;
+					Animated.timing(x, {
+						toValue: w,
+						duration: 180,
+						easing: Easing.out(Easing.cubic),
+						useNativeDriver: true,
+					}).start(() => dismissRef.current());
+				} else {
+					Animated.spring(x, {
+						toValue: 0,
+						useNativeDriver: true,
+						bounciness: 0,
+						speed: 22,
+					}).start();
+				}
+			},
+			onPanResponderTerminate: () => {
+				if (closing.current) return;
+				Animated.spring(x, {
+					toValue: 0,
+					useNativeDriver: true,
+					bounciness: 0,
+					speed: 22,
+				}).start();
+			},
+		}),
+	).current;
+
+	return (
+		<Animated.View
+			style={[styles.edgeSwipeWrap, { transform: [{ translateX: x }] }]}
+			onLayout={(e) => {
+				const w = e.nativeEvent.layout.width;
+				if (w > 0) widthRef.current = w;
+			}}
+			{...pan.panHandlers}
+		>
+			{children}
+		</Animated.View>
+	);
+}
+
 function Shell({
 	sidebarCollapsed,
 	onToggleSidebar,
 	connColor,
+	connLabel,
 	projects,
 	selectedKey,
+	allProjects,
 	onSelectProject,
+	onSelectAllProjects,
+	onTargetProject,
 	agents,
+	taskPreferences,
 	tasks,
 	shown,
 	placeOf,
@@ -792,13 +1051,19 @@ function Shell({
 	onOpenConnection,
 	onOpenTask,
 	onCreate,
+	effortProjectId,
+	launchEffortNotice,
 	onAddProject,
 	notice,
 	api,
+	apiForTask,
 	tab,
 	onTab,
 	loops,
 	onNewLoop,
+	onNewTask,
+	newTaskSeq,
+	onTaskGone,
 	onEditLoop,
 	onLoopsChanged,
 	openTask,
@@ -811,11 +1076,17 @@ function Shell({
 	snack,
 	onOpenSnack,
 	onDismissSnack,
-	composerLead,
-	onLeadSent,
 	runOn,
 	lead,
 	leadLabel,
+	leadNotice,
+	leadControl,
+	leadHistoryToggle,
+	historyVersion,
+	relaySession,
+	leadReadOnly,
+	mainChat,
+	leadChatKey,
 	leadView,
 	boxVersion,
 	leadOpen,
@@ -826,17 +1097,31 @@ function Shell({
 	onAddCallKey,
 	updatingLeadBox,
 	onStartProposal,
+	onAnswerQuestion,
 }: {
 	sidebarCollapsed: boolean;
 	onToggleSidebar: () => void;
 	connColor: string;
+	/** Short label beside the top-left dot when in Demo or Offline, so the way to Boxes is clear. */
+	connLabel?: string | null;
 	projects: ProjectRow[];
 	selectedKey: string | null;
+	allProjects: boolean;
 	onSelectProject: (key: string) => void;
+	onSelectAllProjects: () => void;
+	/** Re-targets New task / New loop without leaving All projects. */
+	onTargetProject: (key: string) => void;
 	/** The agents on the box a new task would run on. */
 	agents: AgentDTO[];
+	taskPreferences: TaskPreferences;
 	/** Every task on every box. */
 	tasks: TaskDTO[];
+	/** The sidebar's + beside Tasks: the composer is asked to take the keyboard. */
+	onNewTask: () => void;
+	/** Counts those asks (Composer `newTaskSeq`). */
+	newTaskSeq: number;
+	/** A task was deleted or archived from its swipe: it leaves the board now. */
+	onTaskGone: (id: string) => void;
 	/** The selected project's tasks, from every box it's on. */
 	shown: TaskDTO[];
 	/** Where a task runs: its box when it isn't the Lead's, and whether that box is away. */
@@ -845,12 +1130,16 @@ function Shell({
 	creating: boolean;
 	onOpenConnection: () => void;
 	onOpenTask: (task: TaskDTO) => void;
-	onCreate: (input: ComposerSubmit) => void;
+	onCreate: (input: ComposerSubmit) => Promise<string | null>;
+	effortProjectId?: string;
+	launchEffortNotice?: string;
 	onAddProject: () => void;
 	/** A box that runs another Ateam than this app; null when none does. */
 	notice: SkewNotice | null;
 	/** The merged board's api (src/fleet.ts): every box at once. */
 	api: AteamApi;
+	/** Box-scoped API for a task, used when a call (e.g. file upload) carries no routable id. */
+	apiForTask: (taskId: string) => AteamApi | null;
 	tab: Tab;
 	onTab: (tab: Tab) => void;
 	/** The selected project's loops. */
@@ -862,7 +1151,7 @@ function Shell({
 	/** The task whose terminal fills the view under the navbar, if any. */
 	openTask: TaskDTO | null;
 	/** Its box, for the terminal. */
-	openTaskView: BoxView;
+	openTaskView: OpenTaskView;
 	/** Whether that terminal should open with the keyboard up (expanded from a tile). */
 	openTaskFocus: boolean;
 	onCloseTask: () => void;
@@ -885,6 +1174,14 @@ function Shell({
 	lead: LeadClient | null;
 	/** The Lead box, named when the phone holds more than one; else null. */
 	leadLabel: string | null;
+	leadNotice?: string;
+	leadControl?: { label: string; run(): Promise<void> };
+	leadHistoryToggle?: { label: string; run(): void };
+	historyVersion?: string;
+	relaySession?: string;
+	leadReadOnly?: boolean;
+	mainChat?: ReturnType<typeof mainChatClient> | null;
+	leadChatKey: string | null;
 	/** The Lead box while it is being reached; null once it answers. */
 	leadView: (BoxView & { title: string }) | null;
 	/** The Lead box's protocol version, skewed or not. */
@@ -901,6 +1198,7 @@ function Shell({
 	updatingLeadBox: boolean;
 	/** "Start it" on one of the Lead's proposals. */
 	onStartProposal: (item: ProposalItem) => void;
+	onAnswerQuestion?: LeadClient["answer"];
 }) {
 	const { width } = useWindowDimensions();
 	const wide = width >= SIDEBAR_MIN_WINDOW;
@@ -908,56 +1206,194 @@ function Shell({
 	// Home becomes the navigator on wide windows; its main view is the board.
 	// Derive this instead of changing tab state during rotation/Split View.
 	const contentTab = wide && tab === "home" ? "board" : tab;
+	// Remember the last non-Mission tab so Mission Control's KeyBar returns to it.
+	const [missionReturnTab, setMissionReturnTab] = useState<Tab>(wide ? "board" : "home");
+	useEffect(() => {
+		if (contentTab !== "mission") setMissionReturnTab(contentTab);
+	}, [contentTab]);
+	const missionBackTab: Tab = wide && missionReturnTab === "home" ? "board" : missionReturnTab;
 	const leaveDetail = () => {
 		onCloseTask();
 		onCloseBoxTerminal();
 		onLead(false);
 	};
-	const [sidebarOrder, setSidebarOrder] = useState<string[]>([]);
+	const selectSidebarProject = (key: string) => {
+		leaveDetail();
+		onSelectProject(key);
+	};
+	const selectSidebarAllProjects = () => {
+		leaveDetail();
+		onSelectAllProjects();
+	};
+	const projectNameById = useMemo(
+		() => new Map(projects.flatMap((p) => p.members.map((m) => [m.id, p.name] as const))),
+		[projects],
+	);
+	const projectNameOf = useCallback(
+		(projectId: string | null) =>
+			allProjects && projectId ? (projectNameById.get(projectId) ?? null) : null,
+		[allProjects, projectNameById],
+	);
+	// The Board card swiped open, if any: one at a time.
+	const [swipedCard, setSwipedCard] = useState<string | null>(null);
 	const [missionSession, setMissionSession] = useState<SessionDTO | undefined>();
 	useEffect(() => {
 		if (!openTask) setMissionSession(undefined);
 	}, [openTask]);
 	const [missionMode, setMissionMode] = useState<"tasks" | "loops">("tasks");
 	const missionViews = useRef(new Map<string, MissionViewState>());
-	const missionScope = `${selectedKey}:${missionMode}`;
+	const missionScope = `${allProjects ? "all" : selectedKey}:${missionMode}`;
 	let missionMemory = missionViews.current.get(missionScope);
 	if (!missionMemory) {
 		missionMemory = { sessions: {} };
 		missionViews.current.set(missionScope, missionMemory);
 	}
 	const [missionJump, setMissionJump] = useState<{ id: string; seq: number } | null>(null);
-	const loopTaskIds = new Set(loops.flatMap((loop) => (loop.taskId ? [loop.taskId] : [])));
-	const missionTasks = sortTasks(
-		// Like desktop, membership comes from live sessions, even for a merged task.
-		shown.filter((t) => loopTaskIds.has(t.id) === (missionMode === "loops")),
-		"status",
-	);
-	const sidebarRank = new Map(sidebarOrder.map((id, i) => [id, i]));
-	missionTasks.sort(
-		(a, b) => (sidebarRank.get(a.id) ?? Infinity) - (sidebarRank.get(b.id) ?? Infinity),
-	);
 	// A full terminal (a task's, or a box's) covers the tab's content. The Lead
 	// covers it too, under a task opened from one of its chips: closing the task
 	// comes back to the chat.
 	const covered = openTask !== null || boxTerminal !== null;
 	const showLead = leadOpen && !covered;
 	const showTab = !covered && !leadOpen;
+	const sidebarList = useSidebarTasks(
+		api,
+		projects,
+		selectedKey,
+		shown,
+		loops,
+		wide || (showTab && contentTab === "home"),
+		allProjects,
+	);
+	const missionTasks = useMemo(() => {
+		const byId = new Map(shown.map((t) => [t.id, t]));
+		const ids =
+			missionMode === "loops"
+				? [...sidebarList.loopTaskIds]
+				: sidebarTileOrder(sidebarList.groups, sidebarList.ordered);
+		return ids.flatMap((id) => {
+			const task = byId.get(id);
+			return task ? [task] : [];
+		});
+	}, [shown, sidebarList.loopTaskIds, missionMode, sidebarList.groups, sidebarList.ordered]);
 	// On a call with the Lead, its button says so from every screen.
 	const onCall = useLeadCall().state !== "off";
-	// The composer's Task | Lead switch floats over these lists: it fades while
-	// one scrolls and returns when it stops.
-	const { faded, scrollProps } = useScrollFade();
-	// The top bar floats too: these lists scroll beneath it and fade out under
-	// it (TopFade), padded by its height so they start below it. Terminals, the
-	// Lead and Mission's pages start below it instead.
+	// Track keyboard height at Shell level so the on-demand composer rides up
+	// flush on top of the keyboard without missing mount-time keyboardWillShow.
+	const kb = useKeyboardHeight();
+	// The composer is hidden by default and opened on demand from the bottom + bubble
+	// (or Mission Control's / the iPad sidebar's +).
+	const [composerOpen, setComposerOpen] = useState(false);
+	const composerClosing = useRef(false);
+	const sheetSlide = useRef(new Animated.Value(180)).current;
+	const backdropOpacity = useRef(new Animated.Value(0)).current;
+	const sheetTranslateY = useMemo(
+		() => Animated.add(Animated.multiply(kb.height, -1), sheetSlide),
+		[kb.height, sheetSlide],
+	);
+	const openComposer = useCallback(() => {
+		composerClosing.current = false;
+		sheetSlide.stopAnimation();
+		backdropOpacity.stopAnimation();
+		sheetSlide.setValue(180);
+		backdropOpacity.setValue(0);
+		setComposerOpen(true);
+		onNewTask();
+	}, [backdropOpacity, onNewTask, sheetSlide]);
+	const closeComposer = useCallback(() => {
+		if (composerClosing.current) return;
+		composerClosing.current = true;
+		Keyboard.dismiss();
+		sheetSlide.stopAnimation();
+		backdropOpacity.stopAnimation();
+		Animated.parallel([
+			Animated.timing(sheetSlide, {
+				toValue: 180,
+				duration: 200,
+				easing: KEYBOARD_EASING,
+				useNativeDriver: true,
+			}),
+			Animated.timing(backdropOpacity, {
+				toValue: 0,
+				duration: 180,
+				useNativeDriver: true,
+			}),
+		]).start(() => {
+			if (!composerClosing.current) return;
+			composerClosing.current = false;
+			setComposerOpen(false);
+		});
+	}, [backdropOpacity, sheetSlide]);
+	useEffect(() => {
+		if (!showTab) {
+			composerClosing.current = false;
+			setComposerOpen(false);
+		}
+	}, [showTab]);
+	// Reveal the composer in sync with the keyboard rising (with a brief fallback
+	// when a hardware keyboard is attached and no soft keyboard opens).
+	useEffect(() => {
+		if (!composerOpen || composerClosing.current) return;
+		const reveal = () => {
+			Animated.parallel([
+				Animated.timing(sheetSlide, {
+					toValue: 0,
+					duration: 250,
+					easing: KEYBOARD_EASING,
+					useNativeDriver: true,
+				}),
+				Animated.timing(backdropOpacity, {
+					toValue: 1,
+					duration: 200,
+					useNativeDriver: true,
+				}),
+			]).start();
+		};
+		if (kb.visible) {
+			reveal();
+			return;
+		}
+		const fallback = setTimeout(reveal, 120);
+		return () => clearTimeout(fallback);
+	}, [backdropOpacity, composerOpen, kb.visible, sheetSlide]);
+	// The top and bottom bars float over scrolling lists (with TopFade / BottomFade),
+	// padded by their measured heights. Single terminals and Mission Control open in
+	// full-height mode without the Home project/box nav bar or bottom dock.
 	const [topInset, setTopInset] = useState(TOP_INSET_GUESS);
+	const [bottomInset, setBottomInset] = useState(BOTTOM_INSET_GUESS);
+	const inTerminal = Boolean(openTask || boxTerminal);
+	const inMission = showTab && contentTab === "mission";
+	const hideTopNav = inTerminal || inMission;
+	const terminalDisconnected = Boolean(
+		(openTask && !openTaskView.api) || (boxTerminal && !boxTerminal.api),
+	);
+	const [showBoxPop, setShowBoxPop] = useState(terminalDisconnected);
+	const boxPopAnim = useRef(new Animated.Value(terminalDisconnected ? 1 : 0)).current;
+	useEffect(() => {
+		if (terminalDisconnected) {
+			setShowBoxPop(true);
+			Animated.spring(boxPopAnim, {
+				toValue: 1,
+				useNativeDriver: true,
+				damping: 18,
+				stiffness: 240,
+			}).start();
+			return;
+		}
+		Animated.timing(boxPopAnim, {
+			toValue: 0,
+			duration: 180,
+			useNativeDriver: true,
+		}).start(({ finished }) => {
+			if (finished) setShowBoxPop(false);
+		});
+	}, [boxPopAnim, terminalDisconnected]);
 	const listUnder =
 		showTab && (contentTab === "board" || contentTab === "home" || contentTab === "loops");
 	return (
 		<KeyboardAvoidingView
 			style={styles.shellRoot}
 			behavior={Platform.OS === "ios" ? "padding" : undefined}
+			enabled={(inTerminal || inMission || showLead) && !composerOpen}
 		>
 			<StatusBar barStyle="light-content" backgroundColor={C.bg} />
 			<View style={styles.shellColumns}>
@@ -967,6 +1403,18 @@ function Shell({
 						testID="project-task-sidebar"
 					>
 						<View style={[styles.sidebarHeader, sidebarCollapsed && styles.sidebarHeaderRail]}>
+							{/* Collapsed, the rail lists the projects as tiles instead. */}
+							{sidebar && (
+								<ProjectSwitcher
+									style={styles.sidebarSwitcher}
+									projects={projects}
+									selectedKey={selectedKey}
+									all={allProjects}
+									onSelect={selectSidebarProject}
+									onSelectAll={selectSidebarAllProjects}
+									onAdd={onAddProject}
+								/>
+							)}
 							<Pressable
 								style={styles.sidebarToggle}
 								onPress={onToggleSidebar}
@@ -978,17 +1426,16 @@ function Shell({
 							</Pressable>
 						</View>
 						<HomeScreen
-							key={selectedKey ?? "none"}
+							key={allProjects ? "all" : (selectedKey ?? "none")}
 							api={api}
-							onOrder={setSidebarOrder}
+							list={sidebarList}
 							sidebar
 							rail={sidebarCollapsed}
 							projects={projects}
 							selectedKey={selectedKey}
-							onSelectProject={(key) => {
-								leaveDetail();
-								onSelectProject(key);
-							}}
+							allProjects={allProjects}
+							onSelectProject={selectSidebarProject}
+							onSelectAllProjects={selectSidebarAllProjects}
 							placeOf={placeOf}
 							onAddProject={onAddProject}
 							tasks={shown}
@@ -999,7 +1446,7 @@ function Shell({
 							}
 							onOpenTask={(task) => {
 								if (contentTab === "mission" && showTab) {
-									setMissionMode(loopTaskIds.has(task.id) ? "loops" : "tasks");
+									setMissionMode(sidebarList.loopTaskIds.has(task.id) ? "loops" : "tasks");
 									setMissionJump((j) => ({ id: task.id, seq: (j?.seq ?? 0) + 1 }));
 								} else {
 									leaveDetail();
@@ -1011,112 +1458,165 @@ function Shell({
 								onTab("loops");
 							}}
 							onNewLoop={onNewLoop}
+							onNewTask={() => {
+								leaveDetail();
+								openComposer();
+							}}
+							onTaskGone={onTaskGone}
 						/>
 					</View>
 				)}
 				{/* Keep the main pane mounted when the sidebar appears/disappears. */}
 				<View key="main" style={styles.shellMain} testID="main-pane">
-					<View style={styles.topBar} onLayout={(e) => setTopInset(e.nativeEvent.layout.height)}>
-						{/* Only behind a list: elsewhere the bar has nothing under it to fade. */}
-						{listUnder && <TopFade height={topInset} />}
-						<View style={styles.boardHeader}>
-							<Pressable style={styles.statusHit} onPress={onOpenConnection} hitSlop={10}>
-								<View style={[styles.statusDot, { backgroundColor: connColor }]} />
-							</Pressable>
-							<View style={styles.headerCenter}>
-								<TabStrip
-									tab={leadOpen ? null : contentTab}
-									hideHome={wide}
-									onChange={(t) => {
-										// A tab tap from the full terminal (or the Lead) leaves it, like the desktop.
-										onCloseTask();
-										onCloseBoxTerminal();
-										onLead(false);
-										onTab(t);
-									}}
-								/>
-							</View>
-							{/* The Lead, box-wide like the desktop's right sidebar, so it sits apart
-				    from the project's tabs. As wide as the status dot's slot, so the tabs
-				    stay centered. A box's terminal is on its card in Boxes. */}
-							<Pressable
-								style={styles.cornerHit}
-								onPress={() => {
-									// From a task opened out of the chat, back to the chat.
-									const back = covered;
-									onCloseTask();
-									onCloseBoxTerminal();
-									onLead(back || !leadOpen);
-								}}
-								hitSlop={10}
-								accessibilityRole="button"
-								accessibilityLabel={
-									onCall
-										? "Lead chat, on a call"
-										: leadBadge === "waiting"
-											? "Lead chat, waiting on you"
-											: leadBadge === "new"
-												? "Lead chat, new messages"
-												: "Lead chat"
-								}
-								accessibilityState={{ selected: showLead }}
-							>
-								<View>
-									{onCall ? (
-										<Feather name="phone" size={18} color={C.green} />
+					{!hideTopNav && (
+						<View style={styles.topBar} onLayout={(e) => setTopInset(e.nativeEvent.layout.height)}>
+							{/* Only behind a list: elsewhere the bar has nothing under it to fade. */}
+							{listUnder && <TopFade height={topInset} />}
+							<View style={styles.boardHeader}>
+								<Pressable
+									style={[styles.statusHit, connLabel && styles.statusHitLabeled]}
+									onPress={onOpenConnection}
+									hitSlop={10}
+									accessibilityRole="button"
+									accessibilityLabel={connLabel ? `Boxes, ${connLabel}` : "Boxes"}
+								>
+									{connLabel ? (
+										<View style={styles.statusPill}>
+											<Feather name="server" size={14} color={connColor} />
+											<Text style={styles.statusPillText}>{connLabel}</Text>
+										</View>
 									) : (
-										<Feather name="message-circle" size={19} color={showLead ? C.ink : C.muted} />
+										<Feather name="server" size={19} color={connColor} />
 									)}
-									{leadBadge && (
-										<View
-											style={[
-												styles.leadDot,
-												leadBadge === "waiting" && { backgroundColor: C.amber },
-											]}
+								</Pressable>
+								<View style={styles.headerCenter}>
+									{!sidebar && (
+										<ProjectSwitcher
+											centered
+											projects={projects}
+											selectedKey={selectedKey}
+											all={allProjects}
+											onSelect={selectSidebarProject}
+											onSelectAll={selectSidebarAllProjects}
+											onAdd={onAddProject}
 										/>
 									)}
 								</View>
-							</Pressable>
-						</View>
-
-						{/* The board still works on a skewed box, so this states the risk and offers
-			    the one fix, rather than blocking the way the handshake used to. A box
-			    AHEAD of the app can't be fixed from here: updating it would only take it
-			    further away, so that case just explains itself. */}
-						{notice && (
-							<View style={styles.skewBar}>
-								<Text style={styles.skewText}>{skewText(notice)}</Text>
-								{notice.version < PROTOCOL_VERSION && !notice.atLatest && (
+								{/* Matches the left slot's width so the project dropdown stays centered;
+								    while Lead chat covers the tabs, closes it back to the board. */}
+								{showLead ? (
 									<Pressable
-										style={[styles.skewBtn, notice.updating && styles.skewBtnBusy]}
-										onPress={notice.onUpdate}
-										disabled={notice.updating}
+										style={[styles.cornerHit, connLabel && styles.statusHitLabeled]}
+										onPress={() => onLead(false)}
+										hitSlop={10}
+										accessibilityRole="button"
+										accessibilityLabel="Close Lead chat"
 									>
-										<Text style={styles.skewBtnText}>
-											{notice.updating ? "Updating…" : "Update box"}
-										</Text>
+										<Feather name="x" size={20} color={C.ink} />
 									</Pressable>
+								) : (
+									<View style={[styles.cornerHit, connLabel && styles.statusHitLabeled]} />
 								)}
-								<Pressable onPress={notice.onDismiss} hitSlop={10} accessibilityLabel="Dismiss">
-									<Feather name="x" size={16} color={C.amber} />
-								</Pressable>
 							</View>
-						)}
-						{notice?.error && (
-							<View style={styles.skewErrorBar}>
-								<Text style={styles.skewErrorText}>{notice.error}</Text>
-							</View>
-						)}
-					</View>
-					{!listUnder && <View style={{ height: topInset }} />}
 
-					{/* While its box is being reached (asleep, or dropped) an open terminal keeps
-			    its place, and attaches (a new gen remounts it) once the box answers. It
-			    talks to its box directly: a pasted image must land where its agent is. */}
-					{openTask && !openTaskView.api ? (
+							{/* The board still works on a skewed box, so this states the risk and offers
+				    the one fix, rather than blocking the way the handshake used to. A box
+				    AHEAD of the app can't be fixed from here: updating it would only take it
+				    further away, so that case just explains itself. */}
+							{notice && (
+								<View style={styles.skewBar}>
+									<Text style={styles.skewText}>{skewText(notice)}</Text>
+									{notice.version < PROTOCOL_VERSION && !notice.atLatest && (
+										<Pressable
+											style={[styles.skewBtn, notice.updating && styles.skewBtnBusy]}
+											onPress={notice.onUpdate}
+											disabled={notice.updating}
+										>
+											<Text style={styles.skewBtnText}>
+												{notice.updating ? "Updating…" : "Update box"}
+											</Text>
+										</Pressable>
+									)}
+									<Pressable onPress={notice.onDismiss} hitSlop={10} accessibilityLabel="Dismiss">
+										<Feather name="x" size={16} color={C.amber} />
+									</Pressable>
+								</View>
+							)}
+							{notice?.error && (
+								<View style={styles.skewErrorBar}>
+									<Text style={styles.skewErrorText}>{notice.error}</Text>
+								</View>
+							)}
+						</View>
+					)}
+					{!listUnder && (
+						<View
+							style={{
+								height: hideTopNav ? STATUS_BAR : topInset,
+								backgroundColor: inMission ? "#000" : undefined,
+							}}
+						/>
+					)}
+					{inTerminal && showBoxPop && (
+						<Animated.View
+							pointerEvents="box-none"
+							style={[
+								styles.boxPopWrap,
+								{
+									opacity: boxPopAnim,
+									transform: [
+										{
+											translateX: boxPopAnim.interpolate({
+												inputRange: [0, 1],
+												outputRange: [-72, 0],
+											}),
+										},
+									],
+								},
+							]}
+						>
+							<GlassPill style={styles.boxPopPill}>
+								<Pressable
+									style={styles.boxPopHit}
+									onPress={onOpenConnection}
+									hitSlop={8}
+									accessibilityRole="button"
+									accessibilityLabel="Box disconnected. Open Boxes"
+								>
+									<Feather name="server" size={16} color={C.amber} />
+									<Text style={styles.boxPopText}>Boxes</Text>
+									<Feather name="chevron-right" size={13} color={C.muted} />
+								</Pressable>
+							</GlassPill>
+						</Animated.View>
+					)}
+					{openTask && launchEffortNotice && (
+						<Text accessibilityLiveRegion="polite" style={styles.launchEffortNotice}>
+							{launchEffortNotice}
+						</Text>
+					)}
+
+					{/* Keep the native terminal mounted across box disconnects/sleeps so the last
+					    painted frame stays visible behind a frosted glass blur overlay instead of
+					    flashing a black reconnecting screen; reattaches cleanly once api returns. */}
+					{openTask && USE_NATIVE_TERMINAL ? (
+						<NativeTerminalScreen
+							key={openTask.id}
+							api={openTaskView.api}
+							task={tasks.find((t) => t.id === openTask.id) ?? openTask}
+							place={openTaskView.box}
+							onClose={onCloseTask}
+							autoFocus={openTaskFocus}
+							initialSession={missionSession?.taskId === openTask.id ? missionSession : undefined}
+							backIcon={<TabIcon tab={contentTab} size={16} color={C.ink} />}
+							reconnectStatus={openTaskView.status}
+							wakeError={openTaskView.wakeError}
+						/>
+					) : openTask && !openTaskView.api ? (
 						<ReconnectingTerminal
 							lead={<AgentIcon agentId={openTask.agentId} size={12} />}
 							title={(tasks.find((t) => t.id === openTask.id) ?? openTask).name}
+							place={openTaskView.box}
 							onBack={onCloseTask}
 							status={openTaskView.status}
 							wakeError={openTaskView.wakeError}
@@ -1126,21 +1626,14 @@ function Shell({
 							key={`${openTaskView.gen}:${openTask.id}`}
 							api={openTaskView.api}
 							task={tasks.find((t) => t.id === openTask.id) ?? openTask}
+							place={openTaskView.box}
 							onClose={onCloseTask}
 							autoFocus={openTaskFocus}
 							initialSession={missionSession?.taskId === openTask.id ? missionSession : undefined}
 						/>
-					) : boxTerminal && !boxTerminal.api ? (
-						<ReconnectingTerminal
-							lead={<Feather name="terminal" size={12} color={C.ink} />}
-							title={boxTerminal.title}
-							onBack={onCloseBoxTerminal}
-							status={boxTerminal.status}
-							wakeError={boxTerminal.wakeError}
-						/>
-					) : boxTerminal?.api ? (
+					) : boxTerminal ? (
 						<BoxTerminalScreen
-							key={`${boxTerminal.gen}:box`}
+							key="box-terminal"
 							api={boxTerminal.api}
 							onClose={onCloseBoxTerminal}
 							onUpdateBox={boxTerminal.onUpdateBox}
@@ -1149,15 +1642,22 @@ function Shell({
 							boxAtLatest={boxTerminal.boxAtLatest}
 							run={boxTerminal.run}
 							onRan={boxTerminal.onRan}
+							backIcon={<TabIcon tab={contentTab} size={16} color={C.ink} />}
+							reconnectStatus={boxTerminal.status}
+							wakeError={boxTerminal.wakeError}
 						/>
 					) : null}
 					{showTab && contentTab === "board" && (
 						<ScrollView
 							style={styles.board}
-							contentContainerStyle={[styles.boardContent, { paddingTop: topInset + 16 }]}
+							contentContainerStyle={[
+								styles.boardContent,
+								{ paddingTop: topInset + 16, paddingBottom: bottomInset + 16 },
+							]}
+							scrollIndicatorInsets={{ top: topInset, bottom: bottomInset }}
 							showsVerticalScrollIndicator={false}
 							keyboardShouldPersistTaps="handled"
-							{...scrollProps}
+							onScrollBeginDrag={() => setSwipedCard(null)}
 						>
 							<View style={styles.contentColumn}>
 								{loading && shown.length === 0 ? (
@@ -1180,15 +1680,32 @@ function Shell({
 													<Text style={styles.eyebrow}>{col.label}</Text>
 													<Text style={styles.eyebrowCount}>{inCol.length}</Text>
 												</View>
-												{inCol.map((t) => (
-													<TaskCard
-														key={t.id}
-														task={t}
-														tint={col.tint}
-														place={placeOf(t)}
-														onOpen={() => onOpenTask(t)}
-													/>
-												))}
+												{inCol.map((t) => {
+													const place = placeOf(t);
+													// A task whose box is asleep or not answering can't be
+													// changed from here.
+													const actions = place.away
+														? []
+														: taskSwipeActions(api, t, { gone: onTaskGone });
+													return (
+														<SwipeActions
+															key={t.id}
+															style={styles.cardSwipe}
+															actions={actions}
+															open={swipedCard === t.id}
+															onOpenChange={(open) => setSwipedCard(open ? t.id : null)}
+														>
+															<TaskCard
+																task={t}
+																tint={col.tint}
+																place={place}
+																projectName={projectNameOf(t.projectId)}
+																onOpen={() => onOpenTask(t)}
+																actions={actions}
+															/>
+														</SwipeActions>
+													);
+												})}
 											</View>
 										);
 									})
@@ -1198,22 +1715,25 @@ function Shell({
 					)}
 					{showTab && contentTab === "home" && (
 						<HomeScreen
-							key={selectedKey ?? "none"}
+							key={allProjects ? "all" : (selectedKey ?? "none")}
 							api={api}
-							onOrder={setSidebarOrder}
+							list={sidebarList}
 							projects={projects}
 							selectedKey={selectedKey}
+							allProjects={allProjects}
 							onSelectProject={onSelectProject}
+							onSelectAllProjects={onSelectAllProjects}
 							placeOf={placeOf}
 							onAddProject={onAddProject}
+							onTaskGone={onTaskGone}
 							tasks={shown}
 							loops={loops}
 							loading={loading}
 							onOpenTask={onOpenTask}
 							onOpenLoops={() => onTab("loops")}
 							onNewLoop={onNewLoop}
-							scrollProps={scrollProps}
 							topInset={topInset}
+							bottomInset={bottomInset}
 						/>
 					)}
 					{showTab && contentTab === "mission" && (
@@ -1221,9 +1741,11 @@ function Shell({
 							key={missionScope}
 							memory={missionMemory}
 							api={api}
+							apiForTask={apiForTask}
+							projectName={allProjects ? projectNameOf : undefined}
 							tasks={missionTasks}
 							agents={agents}
-							scope={selectedKey ?? "all"}
+							scope={allProjects ? "all" : (selectedKey ?? "all")}
 							mode={missionMode}
 							onMode={(mode) => {
 								setMissionJump(null);
@@ -1234,6 +1756,17 @@ function Shell({
 								setMissionSession(session);
 								onExpandTask(task);
 							}}
+							onClose={() => onTab(missionBackTab)}
+							backIcon={<TabIcon tab={missionBackTab} size={18} color={C.ink} />}
+							onNewTask={openComposer}
+							onNewLoop={onNewLoop}
+							onOpenLead={() => {
+								onCloseTask();
+								onCloseBoxTerminal();
+								onLead(true);
+							}}
+							onCall={onCall}
+							leadBadge={leadBadge}
 							jump={missionJump}
 							onJumpMissing={(id) => {
 								const task = shown.find((t) => t.id === id);
@@ -1241,56 +1774,177 @@ function Shell({
 							}}
 						/>
 					)}
-					{showLead && leadView && (
-						<ReconnectingTerminal
-							lead={<Feather name="message-circle" size={12} color={C.ink} />}
-							title={leadView.title}
-							onBack={() => onLead(false)}
-							status={leadView.status}
-							wakeError={leadView.wakeError}
-						/>
-					)}
-					{showLead && !leadView && (
-						<LeadScreen
-							lead={lead}
-							boxLabel={leadLabel}
-							supported={boxSupports("lead", boxVersion)}
-							boxVersion={boxVersion}
-							tasks={tasks}
-							onOpenTask={onOpenTask}
-							onUpdateBox={onUpdateLeadBox}
-							updating={updatingLeadBox}
-							onStartProposal={onStartProposal}
-							callKeyMissing={callKeyMissing}
-							onAddCallKey={onAddCallKey}
-						/>
+					{showLead && (
+						<EdgeSwipeDismiss
+							leftOffset={wide ? (sidebarCollapsed ? SIDEBAR_RAIL_WIDTH : SIDEBAR_WIDTH) : 0}
+							onDismiss={() => onLead(false)}
+						>
+							{leadView ? (
+								<ReconnectingTerminal
+									lead={<Feather name="message-circle" size={12} color={C.ink} />}
+									title={leadView.title}
+									onBack={() => onLead(false)}
+									status={leadView.status}
+									wakeError={leadView.wakeError}
+								/>
+							) : (
+								<LeadScreen
+									key={leadChatKey ?? "unavailable"}
+									chatKey={leadChatKey ?? ""}
+									notice={leadNotice}
+									control={leadControl}
+									historyToggle={leadHistoryToggle}
+									historyVersion={historyVersion}
+									relaySession={relaySession}
+									readOnly={leadReadOnly}
+									mainChat={mainChat}
+									lead={lead}
+									boxLabel={leadLabel}
+									supported={boxSupports("lead", boxVersion)}
+									boxVersion={boxVersion}
+									tasks={tasks}
+									onOpenTask={onOpenTask}
+									onUpdateBox={onUpdateLeadBox}
+									updating={updatingLeadBox}
+									onStartProposal={onStartProposal}
+									onAnswerQuestion={onAnswerQuestion}
+									callKeyMissing={callKeyMissing}
+									onAddCallKey={onAddCallKey}
+								/>
+							)}
+						</EdgeSwipeDismiss>
 					)}
 					{showTab && contentTab === "loops" && (
 						<LoopsScreen
 							api={api}
 							loops={loops}
 							tasks={shown}
+							projectName={allProjects ? projectNameOf : undefined}
 							onOpenTask={onOpenTask}
 							onCreate={onNewLoop}
 							onEdit={onEditLoop}
 							onChanged={onLoopsChanged}
 							topInset={topInset}
+							bottomInset={bottomInset}
 						/>
 					)}
+					{!listUnder && showTab && !inMission && <View style={{ height: bottomInset }} />}
 
-					{showTab && (contentTab === "board" || contentTab === "home") && (
-						<Composer
-							agents={agents}
-							busy={creating}
-							onSubmit={onCreate}
-							lead={composerLead}
-							onLeadSent={onLeadSent}
-							switchFaded={faded}
-							snack={snack}
-							onOpenSnack={onOpenSnack}
-							onDismissSnack={onDismissSnack}
-							runOn={runOn}
-						/>
+					{inMission && snack && !composerOpen && (
+						<View pointerEvents="box-none" style={styles.missionSnackWrap}>
+							<ComposerSnack snack={snack} onOpen={onOpenSnack} onDismiss={onDismissSnack} />
+						</View>
+					)}
+
+					{showTab && !inMission && !composerOpen && (
+						<View
+							pointerEvents="box-none"
+							style={styles.bottomBar}
+							onLayout={(e) => setBottomInset(e.nativeEvent.layout.height)}
+						>
+							{listUnder && <BottomFade height={bottomInset} />}
+							{snack ? (
+								<ComposerSnack snack={snack} onOpen={onOpenSnack} onDismiss={onDismissSnack} />
+							) : null}
+							<View pointerEvents="box-none" style={styles.bottomDock}>
+								<TabStrip
+									tab={contentTab}
+									hideHome={wide}
+									onChange={(t) => {
+										onCloseTask();
+										onCloseBoxTerminal();
+										onLead(false);
+										onTab(t);
+									}}
+								/>
+								<GlassPill style={styles.plusBubble}>
+									<Pressable
+										style={styles.plusHit}
+										onPress={() => {
+											onCloseTask();
+											onCloseBoxTerminal();
+											onLead(true);
+										}}
+										hitSlop={6}
+										accessibilityRole="button"
+										accessibilityLabel={
+											onCall
+												? "Lead chat, on a call"
+												: leadBadge === "waiting"
+													? "Lead chat, waiting on you"
+													: leadBadge === "new"
+														? "Lead chat, new messages"
+														: "Lead chat"
+										}
+									>
+										<View>
+											{onCall ? (
+												<Feather name="phone" size={18} color={C.green} />
+											) : (
+												<Feather name="message-circle" size={19} color={C.ink} />
+											)}
+											{leadBadge && (
+												<View
+													style={[
+														styles.leadDot,
+														leadBadge === "waiting" && { backgroundColor: C.amber },
+													]}
+												/>
+											)}
+										</View>
+									</Pressable>
+								</GlassPill>
+								<GlassPill style={styles.plusBubble}>
+									<Pressable
+										style={styles.plusHit}
+										onPress={openComposer}
+										hitSlop={6}
+										accessibilityRole="button"
+										accessibilityLabel="New task"
+									>
+										<Feather name="plus" size={20} color={C.ink} />
+									</Pressable>
+								</GlassPill>
+							</View>
+						</View>
+					)}
+
+					{showTab && composerOpen && (
+						<View style={styles.composerOverlay} pointerEvents="box-none">
+							<Animated.View style={[styles.composerBackdrop, { opacity: backdropOpacity }]}>
+								<Pressable
+									style={StyleSheet.absoluteFill}
+									onPress={closeComposer}
+									accessibilityRole="button"
+									accessibilityLabel="Dismiss new task"
+								/>
+							</Animated.View>
+							<Animated.View
+								style={[styles.composerSheet, { transform: [{ translateY: sheetTranslateY }] }]}
+							>
+								<Composer
+									preferences={taskPreferences}
+									agents={agents}
+									api={api}
+									effortProjectId={effortProjectId}
+									busy={creating}
+									onSubmit={onCreate}
+									snack={snack}
+									onOpenSnack={onOpenSnack}
+									onDismissSnack={onDismissSnack}
+									runOn={runOn}
+									projectPicker={
+										allProjects && projects.length > 1
+											? { options: projects, value: selectedKey, onChange: onTargetProject }
+											: undefined
+									}
+									newTaskSeq={newTaskSeq}
+									autoFocus
+									keyboardUp={kb.visible}
+									onClose={closeComposer}
+								/>
+							</Animated.View>
+						</View>
 					)}
 				</View>
 			</View>
@@ -1304,13 +1958,18 @@ export default function App() {
 	useColorScheme(); // reserved: theme-aware later
 	const [view, setView] = useState<"connect" | "board">("connect");
 	// The connection screen shows the Boxes list (src/BoxesScreen.tsx), Get started when
-	// there's no box yet (src/GetStartedScreen.tsx), the form for adding or editing one,
-	// or Create a box (src/CreateBoxScreen.tsx).
-	const [connectScreen, setConnectScreen] = useState<"list" | "form" | "create">("list");
+	// there's no box yet (src/GetStartedScreen.tsx), the Add a box chooser ("choose"),
+	// the form for connecting or editing one, or Create a box (src/CreateBoxScreen.tsx).
+	const [connectScreen, setConnectScreen] = useState<"list" | "choose" | "form" | "create">("list");
+	// Where tapping Back on the manual form returns: Boxes when editing, chooser or Create
+	// when coming from those paths.
+	const [formReturnTo, setFormReturnTo] = useState<"list" | "choose" | "create">("list");
 	const [boxes, setBoxes] = useState<SavedBox[]>([]);
 	const boxesRef = useRef<SavedBox[]>([]);
 	// The saved box the form is editing, by its key.
 	const [editingKey, setEditingKey] = useState<string | null>(null);
+	const [inlinePairBox, setInlinePairBox] = useState<SavedConnection | null>(null);
+	const [pendingPair, setPendingPair] = useState<PairLink[] | null>(null);
 	const [swipeOpenKey, setSwipeOpenKey] = useState<string | null>(null);
 	// Which of Home / Board / Mission Control / Loops is showing.
 	const [tab, setTab] = useState<Tab>("home");
@@ -1319,13 +1978,25 @@ export default function App() {
 	const [loopForm, setLoopForm] = useState<{
 		editing: LoopDTO | null;
 		/** Opened from one of the Lead's proposals: filled in, and marked created on save. */
-		proposal?: { id: string; projectId: string; draft: LoopDraft };
+		proposal?: {
+			id: string;
+			source: string;
+			relaySource?: string;
+			relayId?: string;
+			projectId: string;
+			draft: LoopDraft;
+		};
 	} | null>(null);
 	// A task the Lead proposed, open in its New task sheet.
-	const [proposalSheet, setProposalSheet] = useState<ProposalItem | null>(null);
+	const [proposalSheet, setProposalSheet] = useState<
+		(ProposalItem & { source: string; relaySource?: string; relayId?: string }) | null
+	>(null);
 	// The form: the box being added or edited.
 	const [host, setHost] = useState("");
 	const [port, setPort] = useState("8787");
+	const [sshForm, setSSHForm] = useState<SSHForm>(emptySSHForm);
+	// The provider a new box was made at (Create a box), for the form's hints.
+	const [formSetup, setFormSetup] = useState<SSHSetup | null>(null);
 	// Waking a sleeping box through its provider before connecting (packages/protocol/src/wake.ts).
 	// The provider and the box's inputs ride on the saved box; the provider's account
 	// inputs (its key) live in the Keychain and are only ever held here, in a ref,
@@ -1361,8 +2032,24 @@ export default function App() {
 		createLinks({
 			fleet,
 			// With this phone's token for the box, when it is paired with a locked one.
-			dial: async (url, onClose) =>
-				connect(url, { onClose, token: await loadBoxToken(keyOfUrl(url)) }),
+			dial: async (_url, onClose, box) =>
+				connect(box, {
+					onClose,
+					token: box.ssh ? undefined : await loadBoxToken(boxKey(box)),
+					browserHost: async (url): Promise<Connection | undefined> => {
+						const owner = boxesRef.current.find((b) => {
+							const live = link.conn(boxKey(b));
+							return (
+								(!b.ssh && `ws://${boxKey(b)}` === url) ||
+								(live?.info.wsAddr && `ws://${live.info.wsAddr}` === url)
+							);
+						});
+						if (!owner) return undefined;
+						if (!link.conn(boxKey(owner))) await link.connect(owner, { wake: true });
+						return link.conn(boxKey(owner)) ?? undefined;
+					},
+					log: (event) => connLog.add(boxTitle(box), event),
+				}),
 			boxes: () => boxesRef.current,
 			consented: () => consented.current,
 			askConsent: (then) => hooks.current.askConsent(then),
@@ -1374,6 +2061,7 @@ export default function App() {
 			prepare: (key, c) => hooks.current.prepare(key, c),
 			onConnected: (key, c) => hooks.current.onConnected(key, c),
 			onLinks: setLinks,
+			log: (key, event) => connLog.add(hooks.current.labelOf(key), event),
 		}),
 	);
 	// Each box's board as last seen (src/storage.ts), what stands in while it's away.
@@ -1400,15 +2088,16 @@ export default function App() {
 	const [tasks, setTasks] = useState<TaskDTO[]>([]);
 	const [projects, setProjects] = useState<ProjectDTO[]>([]);
 	// The selected project as its card key (@ateam/protocol unifyProjects): one repo,
-	// on however many boxes.
+	// on however many boxes. Kept even under All projects as the default target for New task/loop.
 	const [selectedKey, setSelectedKey] = useState<string | null>(null);
+	const [allProjects, setAllProjectsState] = useState(false);
 	const [agentsByBox, setAgentsByBox] = useState<Record<string, AgentDTO[]>>({});
 	const [loading, setLoading] = useState(false);
 	const [creating, setCreating] = useState(false);
 	const [openTask, setOpenTask] = useState<TaskDTO | null>(null);
 	// A task started from the composer with "stay on board": the snackbar offers
 	// the way into it for a few seconds.
-	const [startedTask, setStartedTask] = useState<TaskDTO | null>(null);
+	const [startedTask, setStartedTask] = useState<{ task: TaskDTO; fallback?: string } | null>(null);
 	useEffect(() => {
 		if (!startedTask) return;
 		const timer = setTimeout(() => setStartedTask(null), 6000);
@@ -1422,8 +2111,14 @@ export default function App() {
 		const timer = setTimeout(() => setLeadSent(false), 6000);
 		return () => clearTimeout(timer);
 	}, [leadSent]);
-	// A task that couldn't start, said in the snackbar until dismissed or replaced.
-	const [failure, setFailure] = useState<string | null>(null);
+	// Tasks that just asked the user something, said in the snackbar for a few
+	// seconds; the Lead button's amber dot stays until they're answered.
+	const [asked, setAsked] = useState<string | null>(null);
+	useEffect(() => {
+		if (!asked) return;
+		const timer = setTimeout(() => setAsked(null), 8000);
+		return () => clearTimeout(timer);
+	}, [asked]);
 	const [openTaskFocus, setOpenTaskFocus] = useState(false);
 	// What's open over the board that belongs to one box: its terminal, its GitHub
 	// access, or adding a project to it. Each holds that box's key.
@@ -1445,7 +2140,23 @@ export default function App() {
 	// task runs on when its project is on several (the composer's Run on).
 	const [leadPicked, setLeadPicked] = useState<string | null>(null);
 	const [runOnPicked, setRunOnPicked] = useState<string | null>(null);
+	const [taskAgent, setTaskAgent] = useState<string | null>(null);
+	const [taskAuto, setTaskAuto] = useState<boolean | null>(null);
+	const taskPreferences: TaskPreferences = {
+		agentId: taskAgent,
+		auto: taskAuto ?? false,
+		pickAgent: (id) => {
+			setTaskAgent(id);
+			void saveTaskAgent(id);
+		},
+		setAuto: (on) => {
+			setTaskAuto(on);
+			void saveTaskAuto(on);
+		},
+	};
 	const [previewOpen, setPreviewOpen] = useState(false);
+	const [previewKey, setPreviewKey] = useState<string | null>(null);
+	const [sshPreview, setSSHPreview] = useState<{ key: string; port: number } | null>(null);
 	const [previewPort, setPreviewPort] = useState("3000");
 	// The project to restore on launch (loaded from storage before the first read,
 	// so the board opens on it rather than the first one). Updated on every pick.
@@ -1556,6 +2267,14 @@ export default function App() {
 		if (next) setLoops(next);
 	}, [board]);
 
+	// A task left the board: its row and card go, and its terminal if it was open.
+	const dropTask = useCallback((id: string) => {
+		setTasks((prev) => (prev.some((t) => t.id === id) ? prev.filter((t) => t.id !== id) : prev));
+		setOpenTask((t) => (t?.id === id ? null : t));
+	}, []);
+	// The sidebar's + beside Tasks asks the composer to take the keyboard (Composer `newTaskSeq`).
+	const [newTaskSeq, setNewTaskSeq] = useState(0);
+
 	// Live updates: merge each pushed task in place (replace by id, or prepend if new).
 	// The board's RPC fans in every live box and survives their reconnects (src/fleet.ts).
 	useEffect(() => {
@@ -1572,12 +2291,15 @@ export default function App() {
 				return next;
 			});
 		});
+		// Deleted, or archived (a box says both this way), from here or anywhere else.
+		const offRemoved = board.events.onTaskRemoved(dropTask);
 		const offLoops = board.loops.onUpdated(() => void refreshLoops());
 		return () => {
 			off();
+			offRemoved();
 			offLoops();
 		};
-	}, [view, board, fleet, boxByKey, refreshLoops]);
+	}, [view, board, fleet, boxByKey, refreshLoops, dropTask]);
 
 	// Consent state. A ref (not state) because connects read it synchronously and must
 	// not be re-created when it flips, which would retrigger the effects that depend on it.
@@ -1587,10 +2309,17 @@ export default function App() {
 
 	// The Boxes list as it is now, persisted. Through a ref as well as state, so a
 	// connect that lands mid-render still edits the latest list.
-	const commitBoxes = useCallback((next: SavedBox[]) => {
+	const commitBoxes = useCallback(async (next: SavedBox[], required = false) => {
+		const dropped = droppedIdentities(boxesRef.current, next);
 		boxesRef.current = next;
 		setBoxes(next);
-		void saveBoxes(next);
+		// The Keychain follows the saved list: a box's SSH key and password leave with it,
+		// once the list without it is stored (a failed save would bring the box back).
+		if (!(await saveBoxes(next, required)) || !dropped.length || !sshAvailable) return;
+		for (const id of dropped)
+			await sshNative()
+				.removeIdentity(id)
+				.catch(() => {});
 	}, []);
 
 	// How to wake a box through its provider: its key from the Keychain, one adapter
@@ -1662,8 +2391,35 @@ export default function App() {
 		},
 	};
 
+	useEffect(() => {
+		link.ensure(sshPreview?.key ?? null);
+	}, [sshPreview, link]);
 	const openOwner = openTask ? fleet.ownerOf(openTask.id) : null;
-	const leadKey = demo.current ? DEMO : leadBoxOf(boxes, leadPicked);
+	const defaultBox = demo.current ? DEMO : leadBoxOf(boxes, leadPicked);
+	const activeTarget = useLeadRole(link, links, boxes.map(boxKey), demo.current);
+	const [viewHistory, setViewHistory] = useState<string | null>(null);
+	const history = activeTarget?.mainHistory;
+	const viewingHistory =
+		!!viewHistory &&
+		leadOpen &&
+		activeTarget?.chatKey === JSON.stringify([viewHistory, "fallback"]);
+	const shared = viewingHistory
+		? {
+				...activeTarget,
+				key: history?.key ?? null,
+				label: history?.label ?? "Main conversation",
+				chatKey: JSON.stringify([viewHistory, "main"]),
+				relay: history?.relay,
+				historyVersion: history?.historyVersion,
+				readOnly: true,
+				notice: history ? undefined : "Reconnect the main machine to view its history.",
+				control: undefined,
+			}
+		: activeTarget;
+	useEffect(() => {
+		if (viewHistory && !viewingHistory) setViewHistory(null);
+	}, [viewHistory, viewingHistory]);
+	const leadKey = shared ? shared.key : defaultBox;
 	waitingOn.current = new Set(
 		[
 			openOwner,
@@ -1674,6 +2430,7 @@ export default function App() {
 			aiKeysKey,
 			browserKey,
 			updatingKey,
+			sshPreview?.key ?? null,
 			leadOpen ? leadKey : null,
 		].filter((k): k is string => k !== null),
 	);
@@ -1716,6 +2473,7 @@ export default function App() {
 	useEffect(() => {
 		const sub = AppState.addEventListener("change", (s) => {
 			if (demo.current) return;
+			connLog.add(null, `app ${s}`);
 			if (s === "background") {
 				for (const key of link.liveKeys()) keepBoard(key, boardRef.current);
 				return;
@@ -1725,8 +2483,40 @@ export default function App() {
 		return () => sub.remove();
 	}, [link, keepBoard]);
 
+	// The connection log outlives a restart: what the last run kept goes back under
+	// this one's, and each change is written a second later (a drop logs in bursts).
+	useEffect(() => {
+		let timer: ReturnType<typeof setTimeout> | null = null;
+		let off = () => {};
+		let gone = false;
+		const save = () => {
+			if (timer) return;
+			timer = setTimeout(() => {
+				timer = null;
+				void saveConnLog(connLog.serialize());
+			}, 1_000);
+		};
+		connLog.add(null, "app started");
+		// Nothing is written until the kept log is back, or it would be overwritten.
+		void loadConnLog().then((raw) => {
+			if (gone) return;
+			connLog.restore(raw);
+			off = connLog.subscribe(save);
+			save();
+		});
+		return () => {
+			gone = true;
+			off();
+			if (timer) clearTimeout(timer);
+		};
+	}, []);
+
 	// The app itself going (a reload in development): every socket closed, every try stopped.
-	useEffect(() => () => link.pause(), [link]);
+	// Unpause on mount so Fast Refresh cleanup can't leave `link` stuck paused.
+	useEffect(() => {
+		if (!demo.current) link.unpause();
+		return () => link.pause();
+	}, [link]);
 
 	// Back from the connection screen to the board.
 	const leaveConnect = useCallback(() => {
@@ -1734,8 +2524,65 @@ export default function App() {
 		setSwipeOpenKey(null);
 	}, []);
 
+	// Pick a project and remember it, so the next launch lands on it (not project #1).
+	const selectProject = useCallback((key: string) => {
+		preferredKey.current = key;
+		setSelectedKey(key);
+		setAllProjectsState(false);
+		void saveSelectedProject(key);
+		void saveAllProjects(false);
+	}, []);
+	// Browse every project at once while keeping selectedKey as the default target for new tasks/loops.
+	const selectAllProjects = useCallback(() => {
+		setAllProjectsState(true);
+		void saveAllProjects(true);
+	}, []);
+	// Change the target project for New task / New loop without leaving All projects.
+	const targetProject = useCallback((key: string) => {
+		preferredKey.current = key;
+		setSelectedKey(key);
+		void saveSelectedProject(key);
+	}, []);
+
+	// After connecting, pairing, or tapping one or more boxes, land on those boxes
+	// rather than leaving an unrelated box's project selected: open Finish setup if no
+	// agent is installed, Add project if the box has no projects yet, or switch to a
+	// project on the target box(es) when the current selection isn't there.
+	const landOnBoxes = useCallback(
+		(keys: string[], opts?: { installed?: boolean; offerFinish?: boolean }) => {
+			leaveConnect();
+			const primary = keys[0];
+			if (!primary) return;
+			if (
+				keys.length === 1 &&
+				opts?.offerFinish &&
+				(opts.installed || !link.conn(primary)?.info.agents.length)
+			) {
+				setFinishKey(primary);
+				return;
+			}
+			const projs = lastRead.current.projects;
+			const cardsNow = unifyProjects(projs, originsOf(fleet, projs));
+			const keySet = new Set(keys);
+			const onTarget = cardsNow.filter((c) =>
+				c.members.some((m) => m.alias !== null && keySet.has(m.alias)),
+			);
+			if (onTarget.length === 0) {
+				if (link.conn(primary)) setBrowserKey(primary);
+				return;
+			}
+			const current = preferredKey.current ?? selectedKey;
+			if (!onTarget.some((c) => c.key === current) && onTarget[0]) {
+				selectProject(onTarget[0].key);
+			}
+		},
+		[fleet, leaveConnect, link, selectProject, selectedKey],
+	);
+
 	// Fill the form with a saved box, provider and all, or empty it for a new one.
 	const fillForm = useCallback(async (box: SavedBox | null) => {
+		setSSHForm(savedSSHForm(box));
+		setFormSetup(null);
 		setHost(box?.host ?? "");
 		setPort(box?.port ?? "8787");
 		setError(null);
@@ -1779,7 +2626,9 @@ export default function App() {
 			landOnBoard.current = false;
 			await fillForm(box);
 			setFormNotice(notice);
+			setInlinePairBox(null);
 			setEditingKey(boxKey(box));
+			setFormReturnTo("list");
 			setConnectScreen("form");
 		},
 		[fillForm],
@@ -1792,7 +2641,7 @@ export default function App() {
 			landOnBoard.current = false;
 			endDemo();
 			if (link.conn(key)) {
-				leaveConnect();
+				landOnBoxes([key]);
 				return;
 			}
 			// A box its provider puts to sleep that this phone can't wake (no key, or no
@@ -1807,20 +2656,44 @@ export default function App() {
 				link.retry(key);
 				return;
 			}
-			leaveConnect();
-			// A box with no project has nothing to show, so a wake the user asked for
-			// opens Add a project on it.
-			if (!lastRead.current.projects.some((p) => fleet.ownerOf(p.id) === key)) setBrowserKey(key);
+			landOnBoxes([key]);
 		},
-		[link, endDemo, fleet, leaveConnect, wakerFor, editBox],
+		[link, endDemo, landOnBoxes, wakerFor, editBox],
 	);
 
-	const addBox = useCallback(() => {
-		landOnBoard.current = false;
-		void fillForm(null);
-		setEditingKey(null);
-		setConnectScreen("form");
-	}, [fillForm]);
+	const addBox = useCallback(
+		(returnTo: "list" | "choose" = "list") => {
+			landOnBoard.current = false;
+			void fillForm(null);
+			setInlinePairBox(null);
+			setEditingKey(null);
+			setFormReturnTo(returnTo);
+			setConnectScreen("form");
+		},
+		[fillForm],
+	);
+
+	// A machine made at a provider (Create a box, src/provider-setup.ts): the same form,
+	// over SSH, with that provider's login and what its password is called there.
+	// From an `ateamgo://ssh` link (src/ssh-link.ts), `at` is the machine it names.
+	const addBoxOver = useCallback(
+		async (setup: SSHSetup, at?: { host: string; port: string | null }) => {
+			landOnBoard.current = false;
+			setEditingKey(null);
+			await fillForm(null);
+			setSSHForm({ ...emptySSHForm(), enabled: true, user: setup.user });
+			setHost(at?.host ?? "");
+			// A provider whose machines each have their own port leaves it to be typed.
+			setPort(at?.port ?? (setup.portHint ? "" : "22"));
+			setFormSetup(setup);
+			// Any page can open such a link: the host is for the user to recognise.
+			if (at)
+				setFormNotice("Filled in from a link. Check the host is yours, then paste the password.");
+			setFormReturnTo(at ? "list" : "create");
+			setConnectScreen("form");
+		},
+		[fillForm],
+	);
 
 	const onPickProvider = useCallback(async (id: string | null) => {
 		const def = providerById(id);
@@ -1834,6 +2707,20 @@ export default function App() {
 		accounts.current[def.id] = account;
 		setAccountSaved(savedFlags(def, account));
 	}, []);
+
+	// A box set up from a computer and reached over Tailscale (Create a box: Sprites,
+	// exe.dev): the form on Tailscale, with the provider picked when the phone wakes it.
+	const addBoxTailnet = useCallback(
+		async (wakeProvider?: string) => {
+			landOnBoard.current = false;
+			setEditingKey(null);
+			await fillForm(null);
+			if (wakeProvider) await onPickProvider(wakeProvider);
+			setFormReturnTo("create");
+			setConnectScreen("form");
+		},
+		[fillForm, onPickProvider],
+	);
 
 	const setBoxValue = useCallback(
 		(key: string, value: string) => setBoxValues((v) => ({ ...v, [key]: value })),
@@ -1898,6 +2785,8 @@ export default function App() {
 			setGithubKey((k) => (k === key ? null : k));
 			setAiKeysKey((k) => (k === key ? null : k));
 			setBrowserKey((k) => (k === key ? null : k));
+			setSSHPreview((v) => (v?.key === key ? null : v));
+			setPreviewKey((v) => (v === key ? null : v));
 			void refresh();
 		},
 		[fleet, link, refresh],
@@ -1907,8 +2796,14 @@ export default function App() {
 	// soon as it exists, and once it answers, the board, with Add a project open on it.
 	const boxCreation = useBoxCreation({
 		link,
+		savedBox: (host) =>
+			boxesRef.current.find(
+				(b) =>
+					b.ssh?.user === "ateam" && b.host.toLowerCase() === host.toLowerCase() && b.port === "22",
+			),
 		label: PHONE_LABEL,
-		saveBox: (box, replaces) => commitBoxes(touchBox(boxesRef.current, box, Date.now(), replaces)),
+		saveBox: (box, replaces) =>
+			commitBoxes(touchBox(boxesRef.current, box, Date.now(), replaces), true),
 		removeBox: (key) => {
 			commitBoxes(removeBox(boxesRef.current, key));
 			forgetBox(key);
@@ -1955,36 +2850,79 @@ export default function App() {
 	);
 
 	const onConnect = useCallback(async () => {
+		Keyboard.dismiss();
+		if (formBusy) return;
+		if (!consented.current) {
+			hooks.current.askConsent(() => void onConnect());
+			return;
+		}
 		if (!host.trim()) {
-			setError("Enter the box's Tailscale IP or hostname.");
+			setError("Enter the box's IP or hostname.");
+			return;
+		}
+		// Not 22 at a provider whose machines each have their own: never guess it.
+		if (sshForm.enabled && formSetup?.portHint && !port.trim()) {
+			setError(`Enter the box's SSH port. ${formSetup.portHint}.`);
 			return;
 		}
 		const def = providerById(providerId);
-		const box: SavedConnection = {
+		let box: SavedConnection = {
+			...(editingKey ? boxesRef.current.find((b) => boxKey(b) === editingKey) : {}),
 			host: host.trim(),
-			port: port.trim() || "8787",
-			...(def ? { provider: { id: def.id, box: boxValues } } : {}),
+			port: port.trim() || (sshForm.enabled ? "22" : "8787"),
+			provider: def ? { id: def.id, box: boxValues } : undefined,
+			ssh: undefined,
 		};
-		const key = boxKey(box);
 		const replaces = editingKey;
+		// Ateam's installer just ran on it over SSH: a new box, so Finish setting up.
+		let installed = false;
 		landOnBoard.current = false;
 		endDemo();
 		setFormBusy(true);
 		setError(null);
 		try {
+			if (!/^\d+$/.test(box.port) || Number(box.port) < 1 || Number(box.port) > 65535)
+				throw new Error("Enter a port from 1 to 65535.");
+			if (sshForm.enabled) {
+				const known = boxesRef.current.find(
+					(b) =>
+						b.ssh &&
+						b.host.trim().toLowerCase() === box.host.toLowerCase() &&
+						(b.port || "22") === box.port,
+				);
+				const hostKey =
+					known?.ssh?.hostKey ??
+					(sshForm.pinnedHost === box.host.toLowerCase() && sshForm.pinnedPort === box.port
+						? sshForm.hostKey
+						: undefined);
+				box.ssh = await saveSSHForm({ ...sshForm, hostKey });
+				setSSHForm(savedSSHForm(box));
+				let remembered = replaces;
+				({ box, installed } = await prepareSSH(
+					box,
+					async (next) => {
+						await commitBoxes(touchBox(boxesRef.current, next, Date.now(), remembered), true);
+						if (remembered && remembered !== boxKey(next)) forgetBox(remembered);
+						remembered = boxKey(next);
+						setSSHForm(savedSSHForm(next));
+					},
+					setFormNotice,
+				));
+			}
+			const key = boxKey(box);
 			if (!(await link.connect(box, { wake: true, save: true, replaces, onWaking: setWaking }))) {
 				const failed = link.get(key).error;
-				// Locked to its paired devices: saved all the same, so its card asks for a code.
+				// Locked to its paired devices: save it and prompt for the 8-char code inline.
 				if (failed === NEEDS_PAIRING) {
 					commitBoxes(touchBox(boxesRef.current, box, Date.now(), replaces));
 					if (replaces && replaces !== key) forgetBox(replaces);
-					setEditingKey(null);
-					setConnectScreen("list");
+					setInlinePairBox(box);
 					return;
 				}
-				if (failed) setError(failed);
+				setError(failed ?? "Couldn't connect to the box.");
 				return;
 			}
+			setInlinePairBox(null);
 			// An edit that moved the box to another address: the old one leaves the board.
 			if (replaces && replaces !== key) forgetBox(replaces);
 			const unset = def && formAlwaysOnPicked ? await applyAlwaysOn(key, formAlwaysOn) : null;
@@ -1994,12 +2932,17 @@ export default function App() {
 			}
 			setEditingKey(null);
 			setConnectScreen("list");
-			leaveConnect();
-			if (!lastRead.current.projects.some((p) => fleet.ownerOf(p.id) === key)) setBrowserKey(key);
+			landOnBoxes([key], { installed, offerFinish: true });
+		} catch (e) {
+			setError(e instanceof Error ? e.message : String(e));
 		} finally {
 			setFormBusy(false);
+			if (sshForm.enabled) setFormNotice(null);
 		}
 	}, [
+		sshForm,
+		formSetup,
+		formBusy,
 		host,
 		port,
 		providerId,
@@ -2011,8 +2954,7 @@ export default function App() {
 		applyAlwaysOn,
 		formAlwaysOn,
 		formAlwaysOnPicked,
-		fleet,
-		leaveConnect,
+		landOnBoxes,
 		commitBoxes,
 	]);
 
@@ -2029,6 +2971,9 @@ export default function App() {
 		setGithubKey(null);
 		setAiKeysKey(null);
 		setBrowserKey(null);
+		setPreviewKey(null);
+		setPreviewOpen(false);
+		setSSHPreview(null);
 		setLeadOpen(false);
 		const d = demoConnection();
 		link.adopt(DEMO, d);
@@ -2059,13 +3004,6 @@ export default function App() {
 		void startDemo();
 	}, [startDemo]);
 
-	// Pick a project and remember it, so the next launch lands on it (not project #1).
-	const selectProject = useCallback((key: string) => {
-		preferredKey.current = key;
-		setSelectedKey(key);
-		void saveSelectedProject(key);
-	}, []);
-
 	const onLeadBox = useCallback((box: SavedBox) => {
 		const key = boxKey(box);
 		setLeadPicked(key);
@@ -2074,16 +3012,22 @@ export default function App() {
 
 	// Pairing (protocol v29). A box locked to its paired devices refuses this phone
 	// until it trades a one-time code for a token of its own, kept in the Keychain
-	// and sent with every connect from then on.
+	// and sent with every connect from then on. Track redeemed codes so retrying a
+	// failed post-redemption connect uses the saved token instead of reusing a spent code.
+	const redeemedCodes = useRef(new Set<string>());
 	const pairBox = useCallback(
 		async (box: SavedConnection, code: string, save = false) => {
 			const key = boxKey(box);
-			const token = await redeemPairing(
-				`ws://${box.host}:${box.port || "8787"}`,
-				code,
-				PHONE_LABEL,
-			);
-			await saveBoxToken(key, token);
+			const redeemKey = `${key}:${code}`;
+			if (!redeemedCodes.current.has(redeemKey)) {
+				const token = await redeemPairing(
+					`ws://${box.host}:${box.port || "8787"}`,
+					code,
+					PHONE_LABEL,
+				);
+				await saveBoxToken(key, token);
+				redeemedCodes.current.add(redeemKey);
+			}
 			if (!(await link.connect(box, { wake: true, save }))) {
 				throw new Error(link.get(key).error ?? "Couldn't connect to the box.");
 			}
@@ -2104,51 +3048,35 @@ export default function App() {
 		},
 		[link],
 	);
-	// `ateamgo://pair?…`: the QR a Mac shows (src/pair-link.ts), for one box or every
-	// box it holds, opened by the iPhone's Camera. Any app or web page can open a link
-	// like this, so nothing happens on its own: a malformed one is dropped, and a good
-	// one asks first, naming the boxes it would add (or pair, when they're locked).
-	const offerPairLink = useCallback(
-		(url: string | null): void => {
-			const entries = url ? parsePairLinks(url) : null;
-			if (!entries?.length) return;
-			const where = entries.map((e) => `${e.box.host}:${e.box.port}`).join(", ");
-			Alert.alert(
-				entries.length === 1 ? "Pair with this box?" : `Add these ${entries.length} boxes?`,
-				`Ateam Go adds ${entries.length === 1 ? "the box at" : "the boxes at"} ${where}, pairing with the locked ones. Only go on if you just showed this code on your Mac.`,
-				[
-					{ text: "Cancel", style: "cancel" },
-					{
-						text: entries.length === 1 ? "Pair" : "Add them",
-						onPress: () =>
-							void (async () => {
-								await booted.current;
-								endDemo();
-								const failed: string[] = [];
-								for (const entry of entries) {
-									// A box already on the list keeps what it was saved with.
-									const box = pairTarget(boxesRef.current, entry);
-									try {
-										if (entry.code) await pairBox(box, entry.code, true);
-										else if (!(await link.connect(box, { wake: true, save: true }))) {
-											throw new Error(
-												link.get(boxKey(box)).error ?? "Couldn't connect to the box.",
-											);
-										}
-									} catch (e) {
-										const why = e instanceof Error ? e.message : String(e);
-										failed.push(entries.length === 1 ? why : `${entry.box.host}: ${why}`);
-									}
-								}
-								if (failed.length) {
-									setError(failed.join("\n"));
-									setConnectScreen("list");
-									setView("connect");
-								} else setView("board");
-							})(),
-					},
-				],
-			);
+	// `ateamgo://pair?…` / `ateamgo-dev://pair?…`: the QR or copied link a Mac shows
+	// (src/pair-link.ts). Gates on first-connection consent before opening PairSheet
+	// so ConsentScreen is never obscured on a fresh install.
+	const offerPairLink = useCallback((url: string | null): void => {
+		const entries = url ? parsePairLinks(url) : null;
+		if (!entries?.length) return;
+		const openSheet = () => {
+			redeemedCodes.current.clear();
+			setError(null);
+			setPendingPair(entries);
+		};
+		void booted.current.then(() => {
+			if (!consented.current) hooks.current.askConsent(openSheet);
+			else openSheet();
+		});
+	}, []);
+	const connectPairEntry = useCallback(
+		async (entry: PairLink) => {
+			await booted.current;
+			endDemo();
+			// A box already on the list keeps what it was saved with (provider, wake settings).
+			const box = pairTarget(boxesRef.current, entry);
+			if (entry.code) {
+				await pairBox(box, entry.code, true);
+				return;
+			}
+			if (!(await link.connect(box, { wake: true, save: true }))) {
+				throw new Error(link.get(boxKey(box)).error ?? "Couldn't connect to the box.");
+			}
 		},
 		[pairBox, endDemo, link],
 	);
@@ -2157,6 +3085,27 @@ export default function App() {
 		const sub = Linking.addEventListener("url", (e) => offerPairLink(e.url));
 		return () => sub.remove();
 	}, [offerPairLink]);
+	// `ateamgo://ssh?…`: a provider's link to one of its machines (src/ssh-link.ts). It
+	// only fills in Add a box: the user pastes the password and taps Connect, and the
+	// first connection asks them to trust the machine.
+	const openSSHLink = useCallback(
+		(url: string | null): void => {
+			const found = url && sshAvailable ? parseSSHLink(url) : null;
+			if (!found) return;
+			void (async () => {
+				await booted.current;
+				endDemo();
+				setView("connect");
+				await addBoxOver(found.setup, { host: found.host, port: found.port });
+			})();
+		},
+		[addBoxOver, endDemo],
+	);
+	useEffect(() => {
+		void Linking.getInitialURL().then(openSSHLink);
+		const sub = Linking.addEventListener("url", (e) => openSSHLink(e.url));
+		return () => sub.remove();
+	}, [openSSHLink]);
 	// The same link, read by the camera inside the app (src/PairScanner.tsx). Loaded when
 	// first opened: a build made before the camera's native code fails on importing it.
 	const scannerRef = useRef<typeof import("./src/PairScanner").PairScanner | null>(null);
@@ -2174,6 +3123,25 @@ export default function App() {
 			);
 		}
 	}, []);
+	const pairSheet = (
+		<PairSheet
+			entries={pendingPair}
+			onConnectEntry={connectPairEntry}
+			onDone={() => {
+				const paired = (pendingPair ?? []).map((e) => boxKey(e.box));
+				redeemedCodes.current.clear();
+				setPendingPair(null);
+				setInlinePairBox(null);
+				setEditingKey(null);
+				setConnectScreen("list");
+				landOnBoxes(paired, { offerFinish: true });
+			}}
+			onClose={() => {
+				redeemedCodes.current.clear();
+				setPendingPair(null);
+			}}
+		/>
+	);
 	const Scanner = scanning ? scannerRef.current : null;
 	const scanner = Scanner ? (
 		<Scanner
@@ -2200,6 +3168,8 @@ export default function App() {
 			cards.map((c) => ({
 				key: c.key,
 				name: c.name,
+				githubOwner: c.githubOwner,
+				color: c.color,
 				members: c.members.map((m) => ({
 					id: m.projectId,
 					machine: m.alias,
@@ -2208,18 +3178,24 @@ export default function App() {
 				on: multi
 					? leadFirst(
 							c.members.map((m) => m.alias ?? ""),
-							leadKey,
+							defaultBox,
 						)
 							.map(labelOf)
 							.join(" · ")
 					: null,
 			})),
-		[cards, multi, labelOf, leadKey],
+		[cards, multi, labelOf, defaultBox],
 	);
-	const selectedCard = cards.find((c) => c.key === selectedKey) ?? null;
+	const selectedCard = cards.find((c) => c.key === selectedKey) ?? cards[0] ?? null;
+	const scopeAll = allProjects && cards.length > 0;
 	const memberIds = useMemo(
-		() => new Set(selectedCard?.members.map((m) => m.projectId) ?? []),
-		[selectedCard],
+		() =>
+			new Set(
+				scopeAll
+					? cards.flatMap((c) => c.members.map((m) => m.projectId))
+					: (selectedCard?.members.map((m) => m.projectId) ?? []),
+			),
+		[scopeAll, cards, selectedCard],
 	);
 	const shown = useMemo(() => tasks.filter((t) => memberIds.has(t.projectId)), [tasks, memberIds]);
 	// Where a task runs, for its row. The Lead's box goes unnamed (the default, as
@@ -2230,23 +3206,23 @@ export default function App() {
 			const key = fleet.ownerOf(t.id);
 			if (!key) return { box: null, away: null };
 			return {
-				box: multi && key !== leadKey ? labelOf(key) : null,
+				box: multi && key !== defaultBox ? labelOf(key) : null,
 				away: awayOf(links[key]),
 			};
 		},
-		[multi, fleet, labelOf, leadKey, links],
+		[multi, fleet, labelOf, defaultBox, links],
 	);
 	const isLive = (key: string) => links[key]?.state === "live";
 	const runOnKeys = leadFirst(
 		(selectedCard?.members ?? []).map((m) => m.alias).filter((k): k is string => k !== null),
-		leadKey,
+		defaultBox,
 	);
-	const runOnKey = pickRunOn(runOnKeys, runOnPicked, leadKey, isLive);
+	const runOnKey = pickRunOn(runOnKeys, runOnPicked, defaultBox, isLive);
 	const runOnMember = selectedCard?.members.find((m) => m.alias === runOnKey) ?? null;
 	const runOn: RunOn | undefined =
 		runOnKeys.length > 1 && runOnKey
 			? {
-					options: runOnKeys.map((k) => ({ key: k, label: labelOf(k), live: isLive(k) })),
+					options: runOnKeys.map((k) => ({ key: k, label: labelOf(k), away: awayOf(links[k]) })),
 					value: runOnKey,
 					onChange: (k) => {
 						setRunOnPicked(k);
@@ -2255,17 +3231,21 @@ export default function App() {
 				}
 			: undefined;
 
-	// Open the box's dev server in the phone browser. The box's IP is the host the
-	// phone reaches it at (already on the tailnet): no tunnel, no discovery.
+	// SSH previews stay inside the app so iOS keeps the tunnel in the foreground.
 	const openPreview = useCallback(() => {
-		const key = runOnKey ?? link.liveKeys()[0] ?? null;
+		const key = previewKey ?? runOnKey ?? link.liveKeys()[0] ?? null;
 		const h = key ? boxByKey(key)?.host : undefined;
 		if (!h) return;
 		const p = previewPort.trim() || "3000";
+		if (!/^\d+$/.test(p) || Number(p) < 1 || Number(p) > 65535) {
+			Alert.alert("Invalid port", "Enter a port from 1 to 65535.");
+			return;
+		}
 		void savePreviewPort(p);
 		setPreviewOpen(false);
-		void Linking.openURL(`http://${h}:${p}`);
-	}, [previewPort, runOnKey, boxByKey, link]);
+		if (key && boxByKey(key)?.ssh) setSSHPreview({ key, port: Number(p) });
+		else void Linking.openURL(`http://${h}:${p}`);
+	}, [previewPort, previewKey, runOnKey, boxByKey, link]);
 
 	// Settles once the launch read has: a reminder tap that launched the app waits
 	// for it rather than racing it to a box.
@@ -2275,25 +3255,39 @@ export default function App() {
 	// biome-ignore lint/correctness/useExhaustiveDependencies: one-shot on mount
 	useEffect(() => {
 		booted.current = (async () => {
-			const [savedBoxes, savedProject, savedPreviewPort, agreed, leadBox, runOnBox, collapsed] =
-				await Promise.all([
-					loadBoxes(),
-					loadSelectedProject(),
-					loadPreviewPort(),
-					loadConsent(),
-					loadLeadBox(),
-					loadRunOn(),
-					loadSidebarCollapsed(),
-				]);
+			const [
+				savedBoxes,
+				savedProject,
+				savedAllProjects,
+				savedPreviewPort,
+				agreed,
+				leadBox,
+				runOnBox,
+				collapsed,
+				taskPrefs,
+			] = await Promise.all([
+				loadBoxes(),
+				loadSelectedProject(),
+				loadAllProjects(),
+				loadPreviewPort(),
+				loadConsent(),
+				loadLeadBox(),
+				loadRunOn(),
+				loadSidebarCollapsed(),
+				loadTaskPreferences(),
+			]);
 			boxesRef.current = savedBoxes;
 			setBoxes(savedBoxes);
 			// Read in the same batch as the boxes, so the reach below can't race ahead
 			// of it and show the disclosure to someone who already accepted.
 			consented.current = agreed;
 			preferredKey.current = savedProject;
+			if (savedAllProjects) setAllProjectsState(true);
 			if (savedPreviewPort) setPreviewPort(savedPreviewPort);
 			setLeadPicked(leadBox);
 			setRunOnPicked(runOnBox);
+			setTaskAgent((picked) => picked ?? taskPrefs.agentId);
+			setTaskAuto((picked) => picked ?? taskPrefs.auto);
 			setSidebarCollapsed((current) => current ?? collapsed);
 			if (savedBoxes.length === 0) return;
 			const boards = await loadBoards(savedBoxes.map(boxKey));
@@ -2370,9 +3364,26 @@ export default function App() {
 	const onRemoveBox = useCallback(
 		(box: SavedBox) => {
 			const key = boxKey(box);
-			commitBoxes(removeBox(boxesRef.current, key));
-			setSwipeOpenKey(null);
-			forgetBox(key);
+			const remove = () => {
+				void commitBoxes(removeBox(boxesRef.current, key));
+				setSwipeOpenKey(null);
+				forgetBox(key);
+			};
+			// Its SSH key leaves the Keychain with it (commitBoxes), and it may be the only
+			// key the server takes: say so before it's gone.
+			const ownKey = droppedIdentities(boxesRef.current, removeBox(boxesRef.current, key));
+			if (box.ssh?.auth !== "key" || !ownKey.length) {
+				remove();
+				return;
+			}
+			Alert.alert(
+				`Remove ${boxTitle(box)}?`,
+				"This phone's SSH key for it is deleted too. The server itself keeps running at your provider, and if no other key opens it, getting back in takes the provider's console.",
+				[
+					{ text: "Cancel", style: "cancel", onPress: () => setSwipeOpenKey(null) },
+					{ text: "Remove", style: "destructive", onPress: remove },
+				],
+			);
 		},
 		[commitBoxes, forgetBox],
 	);
@@ -2415,15 +3426,21 @@ export default function App() {
 	// Composer submit: create a task in the selected project on its Run on box (woken
 	// first if it sleeps), launch the agent, and open its terminal (which attaches to
 	// the just-spawned session), or, asked to stay, leave the board where it is and
-	// say so in the snackbar.
+	// say so in the snackbar. Resolves with why it couldn't, which the composer says
+	// with the prompt back in its field; null once the task has started.
 	const onCreate = useCallback(
-		async (input: ComposerSubmit) => {
+		async (input: ComposerSubmit): Promise<string | null> => {
 			const member = runOnMember;
-			if (!member) return;
+			if (!member) return "Pick a project to start the task in.";
 			const key = member.alias;
 			setCreating(true);
-			setFailure(null);
+			let created: TaskDTO | null = null;
 			try {
+				// A socket the phone still holds can be dead already (its tunnel dropped
+				// with no close event): the task would be sent into it and lost. So the
+				// box is asked first, and reached again below if it doesn't answer.
+				const before = key ? link.conn(key) : null;
+				if (key && before) await link.verify(key);
 				if (key && !link.conn(key)) {
 					const box = boxByKey(key);
 					if (!box || !(await link.connect(box, { wake: true }))) {
@@ -2431,21 +3448,29 @@ export default function App() {
 						throw new Error(`Couldn't reach ${labelOf(key)}. Its card in Boxes says why.`);
 					}
 				}
+				// The pick may predate the agent catalog, especially when this tap woke the box.
+				const conn = key ? link.conn(key) : null;
+				const agentId =
+					key && conn && (conn !== before || !agentsByBox[key]?.length)
+						? taskAgentOnBox(input.agentId, conn.info.agents)
+						: input.agentId;
 				// Agent mode supplies an explicit name; normal mode derives it from the prompt.
 				const name = input.name?.trim() || titleFromPrompt(input.prompt) || "task";
 				const task = await board.tasks.create({
 					projectId: member.projectId,
 					name,
-					agentId: input.agentId,
+					agentId,
 					// The engine may replace a name nobody typed with a model title, once.
 					nameAuto: !input.name?.trim(),
 				});
+				created = task;
 				// Attached on the phone: put on the task's box, where its agent reads them.
-				const boxApi = key ? link.conn(key)?.api : undefined;
+				const boxApi = conn?.api;
 				const files = input.files.length && boxApi ? await filesToBox(boxApi, input.files) : [];
-				await board.pty.spawnAgent({
+				const started = await board.pty.spawnAgent({
 					taskId: task.id,
-					agentId: input.agentId,
+					agentId,
+					effort: input.effort,
 					yolo: input.yolo,
 					agentMode: input.agentMode,
 					prompt: input.prompt || undefined,
@@ -2453,537 +3478,934 @@ export default function App() {
 				});
 				// Task events from launch already carry newer status and agent data.
 				setTasks((prev) => (prev.some((t) => t.id === task.id) ? prev : [task, ...prev]));
+				const fallback =
+					input.effort && input.effort !== started.effort
+						? effortLabel(started.effort ?? null)
+						: undefined;
 				if (input.open) setOpenTask(task);
-				else setStartedTask(task);
+				if (!input.open || fallback) setStartedTask({ task, fallback });
+				return null;
 			} catch (err) {
-				setFailure(err instanceof Error ? err.message : String(err));
+				const msg = err instanceof Error ? err.message : String(err);
+				const box = key ? labelOf(key) : "the box";
+				const why = msg === RPC_CLOSED ? `the connection to ${box} dropped` : msg;
+				if (!created) return msg === RPC_CLOSED ? `Not started: ${why}.` : msg;
+				// The task exists on the box, with no agent in it: say so, since sending
+				// again starts a second one.
+				const task = created;
+				setTasks((prev) => (prev.some((t) => t.id === task.id) ? prev : [task, ...prev]));
+				return `"${task.name}" was created, but its agent didn't start: ${why}.`;
 			} finally {
 				setCreating(false);
 			}
 		},
-		[runOnMember, board, boxByKey, link, labelOf],
+		[runOnMember, board, boxByKey, link, labelOf, agentsByBox],
 	);
 
 	// The Lead: the picked box's own Lead (each box runs one, seeing its tasks only).
 	const leadConn = leadKey ? (link.conn(leadKey) ?? null) : null;
 	const leadVersion = (leadKey ? links[leadKey]?.version : null) ?? PROTOCOL_VERSION;
-	const leadClient = leadConn && boxSupports("lead", leadVersion) ? leadConn.lead : null;
+	const control = shared?.control;
+	const relayId = shared?.relay;
+	const mainChat = useMemo(
+		() => (leadConn && relayId ? mainChatClient(leadConn.rpc, relayId) : null),
+		[leadConn, relayId],
+	);
+	const chatKey = shared?.chatKey ?? leadKey;
+	const leadClient =
+		mainChat ?? (leadConn && boxSupports("lead", leadVersion) ? leadConn.lead : null);
 	// The dot on the header's Lead button (src/lead-badge.ts): the Lead has something
 	// for the user while its chat isn't on screen.
-	const leadBadge = useLeadBadge(
-		leadClient,
-		leadConn ? leadKey : null,
+	const leadOnScreen =
 		view === "board" &&
-			leadOpen &&
-			!openTask &&
-			!boxTerminalKey &&
-			!browserKey &&
-			!boxSettingsKey &&
-			!dotfilesKey &&
-			!githubKey &&
-			!aiKeysKey,
+		leadOpen &&
+		!openTask &&
+		!boxTerminalKey &&
+		!browserKey &&
+		!boxSettingsKey &&
+		!dotfilesKey &&
+		!githubKey &&
+		!aiKeysKey;
+	const leadOwnBadge = useLeadBadge(
+		leadClient,
+		leadConn ? chatKey : null,
+		leadOnScreen,
+		shared?.readOnly ? shared.historyVersion : shared?.relaySession,
+	);
+	// A task's question waits in the chat's "Waiting on you" tray, which the phone
+	// only shows inside the chat: outside it the dot goes amber and a new question
+	// is said once in the snackbar, whose Open leads there.
+	const leadBadge = leadClient && !leadOnScreen ? withQuestions(leadOwnBadge, tasks) : leadOwnBadge;
+	const announced = useRef<ReadonlySet<string>>(new Set());
+	useEffect(() => {
+		const { fresh, open } = unannouncedQuestions(tasks, announced.current);
+		announced.current = open;
+		// On screen in the chat, its tray already shows them.
+		if (leadClient && !leadOnScreen && fresh.length) setAsked(questionSnack(fresh));
+	}, [tasks, leadClient, leadOnScreen]);
+	useEffect(() => {
+		if (leadOnScreen) setAsked(null);
+	}, [leadOnScreen]);
+	const answerTaskQuestion = useCallback(
+		async (input: { taskId: string; questionId: string; answer: string | string[] | null }) => {
+			if (!leadClient) throw new Error("Reconnect to the Lead box to answer this question.");
+			const owner = fleet.ownerOf(input.taskId);
+			// A box-hosted main reached via relay cannot answer questions on another
+			// live box connected to the phone (box links forbid tasks:answerQuestion),
+			// whereas main's own last-seen tasks (where the phone lost its direct link)
+			// must go through mainChat.answer. Mac-hosted mains reach all held boxes and
+			// record/follow via Lead.answer, falling back only on Task not found.
+			if (mainChat && !shared?.relayMac && owner && link.conn(owner)) {
+				await board.tasks.answerQuestion({ ...input, via: "lead" });
+				return;
+			}
+			try {
+				await leadClient.answer(input);
+			} catch (err) {
+				if (
+					mainChat &&
+					err instanceof Error &&
+					(err.message.includes(`Task not found: ${input.taskId}`) ||
+						err.message.includes(OFFLINE_ERROR)) &&
+					owner &&
+					link.conn(owner)
+				) {
+					await board.tasks.answerQuestion({ ...input, via: "lead" });
+					return;
+				}
+				throw err;
+			}
+		},
+		[leadClient, mainChat, shared?.relayMac, fleet, link, board],
 	);
 	// A call with the Lead follows its box and connection (src/lead-call.ts), and
 	// tells a task's new question once, as the desktop's does.
-	const callName = multi && leadKey ? `Lead on ${labelOf(leadKey)}` : "Lead";
-	useEffect(() => setCallTarget(leadKey, leadClient, callName), [leadKey, leadClient, callName]);
+	const callName = shared?.label ?? (multi && leadKey ? `Lead on ${labelOf(leadKey)}` : "Lead");
+	useEffect(
+		() =>
+			setCallTarget(
+				chatKey,
+				leadClient,
+				callName,
+				shared?.relaySession,
+				shared?.readOnly === true,
+				shared != null && !shared.key,
+			),
+		[chatKey, shared, leadClient, callName],
+	);
+	useEffect(() => leadCall.answerWith(answerTaskQuestion), [answerTaskQuestion]);
 	useEffect(() => leadCall.setTasks(tasks), [tasks]);
+	const relayCanControl = useCallback(
+		(relay?: string, relaySource?: string) =>
+			!!relay &&
+			shared?.relay === relay &&
+			shared?.readOnly !== true &&
+			shared?.key === relaySource,
+		[shared],
+	);
+	useEffect(() => {
+		if (
+			proposalSheet?.relayId &&
+			!relayCanControl(proposalSheet.relayId, proposalSheet.relaySource)
+		) {
+			setProposalSheet(null);
+			Alert.alert(
+				"Lead connection changed",
+				"The main Lead connection changed, so reopen this proposal if it is still active.",
+			);
+		}
+		if (
+			loopForm?.proposal?.relayId &&
+			!relayCanControl(loopForm.proposal.relayId, loopForm.proposal.relaySource)
+		) {
+			setLoopForm(null);
+			Alert.alert(
+				"Lead connection changed",
+				"The main Lead connection changed, so reopen this loop proposal if it is still active.",
+			);
+		}
+	}, [proposalSheet, loopForm, relayCanControl]);
 	const anyLive = Object.values(links).some((l) => l.state === "live");
+	// Green only while every box that should be up is: one offline behind a green
+	// dot read as connected while its tasks couldn't be opened or started.
+	const health = fleetHealth(Object.values(links));
 	const linkOf = (key: string | null): BoxLink => (key ? links[key] : undefined) ?? NEW_LINK;
 
-	const dotfilesConn = dotfilesKey ? link.conn(dotfilesKey) : undefined;
-	if (dotfilesKey && dotfilesConn) {
-		return (
-			<DotfilesScreen
-				key={dotfilesKey}
-				rpc={dotfilesConn.rpc}
-				api={dotfilesConn.api}
-				boxLabel={labelOf(dotfilesKey)}
-				supported={boxSupports("dotfiles", dotfilesConn.info.protocolVersion)}
-				onClose={() => setDotfilesKey(null)}
-				onUpdateBox={() => void updateBox(dotfilesKey)}
-				updating={updatingKey === dotfilesKey}
-			/>
-		);
-	}
-
-	const githubConn = githubKey ? link.conn(githubKey) : undefined;
-	if (githubKey && githubConn) {
-		return (
-			<GithubAccessScreen
-				api={githubConn.api}
-				boxLabel={labelOf(githubKey)}
-				supported={boxSupports("githubAccess", githubConn.info.protocolVersion)}
-				onClose={() => setGithubKey(null)}
-				onUpdateBox={() => void updateBox(githubKey)}
-				updating={updatingKey === githubKey}
-			/>
-		);
-	}
-
-	const aiKeysConn = aiKeysKey ? link.conn(aiKeysKey) : undefined;
-	if (aiKeysKey && aiKeysConn) {
-		return (
-			<AiKeysScreen
-				api={aiKeysConn.api}
-				boxLabel={labelOf(aiKeysKey)}
-				onClose={() => setAiKeysKey(null)}
-				onUpdateBox={() => void updateBox(aiKeysKey)}
-				updating={updatingKey === aiKeysKey}
-			/>
-		);
-	}
-
-	const settingsBox = boxSettingsKey ? boxByKey(boxSettingsKey) : null;
-	if (boxSettingsKey && settingsBox) {
-		const conn = link.conn(boxSettingsKey);
-		return (
-			<BoxSettingsScreen
-				key={boxSettingsKey}
-				box={settingsBox}
-				connected={!!conn}
-				security={lockedHere.has(boxSettingsKey) ? "paired" : (conn?.pairing?.state ?? "unknown")}
-				onClose={() => {
-					setBoxSettingsKey(null);
-					setDotfilesKey(null);
-					setGithubKey(null);
-					setAiKeysKey(null);
-				}}
-				onGithub={() => setGithubKey(boxSettingsKey)}
-				onAiKeys={() => openAiKeys(boxSettingsKey)}
-				onDotfiles={() => setDotfilesKey(boxSettingsKey)}
-				onLock={() => lockBox(settingsBox)}
-			/>
-		);
-	}
-
-	// The project browser is a full-screen view-swap (NOT a nested modal: presenting
-	// a modal while the dropdown modal dismisses deadlocks iOS and freezes the app).
-	const browserConn = browserKey ? link.conn(browserKey) : undefined;
-	if (browserKey && browserConn) {
-		return (
-			<ProjectBrowser
-				conn={browserConn}
-				onClose={() => setBrowserKey(null)}
-				onRegistered={(project) => {
-					setBrowserKey(null);
-					const card = unifyProjects([project], { [project.id]: browserKey })[0];
-					if (card) selectProject(card.key);
-					void refresh();
-				}}
-				onOpenTerminal={() => {
-					setBrowserKey(null);
-					setOpenTask(null);
-					setBoxTerminalKey(browserKey);
-				}}
-				onOpenGithub={() => setGithubKey(browserKey)}
-			/>
-		);
-	}
-
-	if (consentOpen) {
-		return <ConsentScreen onAgree={onAgreeConsent} onDemo={onDeclineConsent} />;
-	}
-
-	// Comes back after each step it opens: their screens draw over it, and the box
-	// terminal is the board's, so it steps aside while that is open.
-	if (finishKey && !boxTerminalKey) {
-		const reported = link.conn(finishKey)?.info.agents ?? [];
-		return (
-			<FinishSetupScreen
-				name={labelOf(finishKey)}
-				agents={reported.filter((a): a is InstallableAgent => Object.hasOwn(AGENT_INSTALLS, a))}
-				onSignIn={(command) => {
-					setBoxTerminalRun(command);
-					setView("board");
-					setBoxTerminalKey(finishKey);
-				}}
-				onTerminal={() => {
-					setView("board");
-					setBoxTerminalKey(finishKey);
-				}}
-				onDotfiles={() => setDotfilesKey(finishKey)}
-				onGithub={() => setGithubKey(finishKey)}
-				onAiKeys={() => openAiKeys(finishKey)}
-				onAddProject={() => setBrowserKey(finishKey)}
-				onDone={() => {
-					setFinishKey(null);
-					setView("board");
-				}}
-			/>
-		);
-	}
-
-	// A board to go back to: the saved boxes' (live, or as last seen), or the demo's.
-	const onBoard = demo.current || boxes.length > 0;
-	if (view === "connect") {
-		const leading =
-			onBoard && !landOnBoard.current ? (
-				<Pressable onPress={leaveConnect} hitSlop={8}>
-					<Text style={styles.backText}>‹ Board</Text>
-				</Pressable>
-			) : (
-				<LogoMark />
-			);
-		const making = boxCreation.creation;
-		if (connectScreen === "create") {
+	// Render the active screen into a single root so root-level modals (PairSheet,
+	// Scanner, AttachmentSheetHost) never unmount mid-flow when boxes/views transition.
+	const screen = (() => {
+		const dotfilesConn = dotfilesKey ? link.conn(dotfilesKey) : undefined;
+		if (dotfilesKey && dotfilesConn) {
 			return (
-				<CreateBoxScreen
-					creation={making}
-					onCreate={startCreation}
-					onReachAt={(host) => void boxCreation.reachAt(host)}
-					onDelete={() => void boxCreation.deleteServer()}
-					onStartOver={boxCreation.dismiss}
-					onBack={() => setConnectScreen("list")}
+				<DotfilesScreen
+					key={dotfilesKey}
+					rpc={dotfilesConn.rpc}
+					api={dotfilesConn.api}
+					boxLabel={labelOf(dotfilesKey)}
+					supported={boxSupports("dotfiles", dotfilesConn.info.protocolVersion)}
+					onClose={() => setDotfilesKey(null)}
+					onUpdateBox={() => void updateBox(dotfilesKey)}
+					updating={updatingKey === dotfilesKey}
 				/>
 			);
 		}
-		if (connectScreen === "list" && boxes.length === 0) {
+
+		const githubConn = githubKey ? link.conn(githubKey) : undefined;
+		if (githubKey && githubConn) {
 			return (
-				<GetStartedScreen
-					leading={leading}
-					onScan={openScanner}
-					onCreate={() => setConnectScreen("create")}
-					creating={making && making.step !== "done" ? making.name : null}
-					onHaveBox={addBox}
+				<GithubAccessScreen
+					api={githubConn.api}
+					boxLabel={labelOf(githubKey)}
+					supported={boxSupports("githubAccess", githubConn.info.protocolVersion)}
+					onClose={() => setGithubKey(null)}
+					onUpdateBox={() => void updateBox(githubKey)}
+					updating={updatingKey === githubKey}
+				/>
+			);
+		}
+
+		const aiKeysConn = aiKeysKey ? link.conn(aiKeysKey) : undefined;
+		if (aiKeysKey && aiKeysConn) {
+			return (
+				<AiKeysScreen
+					api={aiKeysConn.api}
+					boxLabel={labelOf(aiKeysKey)}
+					onClose={() => setAiKeysKey(null)}
+					onUpdateBox={() => void updateBox(aiKeysKey)}
+					updating={updatingKey === aiKeysKey}
+				/>
+			);
+		}
+
+		const settingsBox = boxSettingsKey ? boxByKey(boxSettingsKey) : null;
+		if (boxSettingsKey && settingsBox) {
+			const conn = link.conn(boxSettingsKey);
+			return (
+				<BoxSettingsScreen
+					key={boxSettingsKey}
+					box={settingsBox}
+					connected={!!conn}
+					security={lockedHere.has(boxSettingsKey) ? "paired" : (conn?.pairing?.state ?? "unknown")}
+					onClose={() => {
+						setBoxSettingsKey(null);
+						setDotfilesKey(null);
+						setGithubKey(null);
+						setAiKeysKey(null);
+					}}
+					onGithub={() => setGithubKey(boxSettingsKey)}
+					onAiKeys={() => openAiKeys(boxSettingsKey)}
+					onDotfiles={() => setDotfilesKey(boxSettingsKey)}
+					onLock={() => lockBox(settingsBox)}
+					onConnection={() => {
+						setBoxSettingsKey(null);
+						void editBox(settingsBox);
+					}}
+				/>
+			);
+		}
+
+		// The project browser is a full-screen view-swap (NOT a nested modal: presenting
+		// a modal while the dropdown modal dismisses deadlocks iOS and freezes the app).
+		const browserConn = browserKey ? link.conn(browserKey) : undefined;
+		if (browserKey && browserConn) {
+			const extendable = cards
+				.filter(
+					(c): c is typeof c & { githubOwner: string; githubName: string } =>
+						Boolean(c.githubOwner && c.githubName) &&
+						!c.members.some((m) => m.alias === browserKey),
+				)
+				.map((c) => {
+					const fullName = `${c.githubOwner}/${c.githubName}`;
+					return {
+						name: c.name,
+						fullName,
+						cloneUrl: `https://github.com/${fullName}.git`,
+						onBoxes: c.members.map((m) => (m.alias ? labelOf(m.alias) : "Local")).join(" · "),
+					};
+				});
+			return (
+				<ProjectBrowser
+					conn={browserConn}
+					boxName={multi ? labelOf(browserKey) : undefined}
+					extendable={extendable}
+					onClose={() => setBrowserKey(null)}
+					onRegistered={(project) => {
+						setBrowserKey(null);
+						const card = unifyProjects([project], { [project.id]: browserKey })[0];
+						if (card) selectProject(card.key);
+						void refresh();
+					}}
+					onOpenTerminal={() => {
+						setBrowserKey(null);
+						setOpenTask(null);
+						setBoxTerminalKey(browserKey);
+					}}
+					onOpenGithub={() => setGithubKey(browserKey)}
+				/>
+			);
+		}
+
+		if (consentOpen) {
+			return <ConsentScreen onAgree={onAgreeConsent} onDemo={onDeclineConsent} />;
+		}
+
+		// Comes back after each step it opens: their screens draw over it, and the box
+		// terminal is the board's, so it steps aside while that is open.
+		if (finishKey && !boxTerminalKey) {
+			const reported = link.conn(finishKey)?.info.agents ?? [];
+			return (
+				<FinishSetupScreen
+					name={labelOf(finishKey)}
+					agents={reported.filter((a): a is InstallableAgent => Object.hasOwn(AGENT_INSTALLS, a))}
+					onSignIn={(command) => {
+						setBoxTerminalRun(command);
+						setView("board");
+						setBoxTerminalKey(finishKey);
+					}}
+					onTerminal={() => {
+						setView("board");
+						setBoxTerminalKey(finishKey);
+					}}
+					onDotfiles={() => setDotfilesKey(finishKey)}
+					onGithub={() => setGithubKey(finishKey)}
+					onAiKeys={() => openAiKeys(finishKey)}
+					onAddProject={() => setBrowserKey(finishKey)}
+					onDone={() => {
+						setFinishKey(null);
+						setView("board");
+					}}
+				/>
+			);
+		}
+
+		// A board to go back to: the saved boxes' (live, or as last seen), or the demo's.
+		const onBoard = demo.current || boxes.length > 0;
+		if (view === "connect") {
+			const leading =
+				onBoard && !landOnBoard.current ? (
+					<Pressable onPress={leaveConnect} hitSlop={8}>
+						<Text style={styles.backText}>‹ Board</Text>
+					</Pressable>
+				) : (
+					<LogoMark />
+				);
+			const making = boxCreation.creation;
+			if (connectScreen === "create") {
+				return (
+					<CreateBoxScreen
+						onVerify={() => void boxCreation.verify()}
+						creation={making}
+						onCreate={startCreation}
+						onReachAt={(host) => void boxCreation.reachAt(host)}
+						onDelete={() => void boxCreation.deleteServer()}
+						onStartOver={boxCreation.dismiss}
+						onBack={() => setConnectScreen(boxes.length > 0 && !making ? "choose" : "list")}
+						onConnectOver={(setup) => void addBoxOver(setup)}
+						onAddTailnet={(wake) => void addBoxTailnet(wake)}
+						onScan={openScanner}
+						scanner={null}
+					/>
+				);
+			}
+			if (connectScreen === "choose") {
+				return (
+					<GetStartedScreen
+						leading={
+							<Pressable
+								onPress={() => {
+									setError(null);
+									setConnectScreen("list");
+								}}
+								hitSlop={8}
+							>
+								<Text style={styles.backText}>‹ Boxes</Text>
+							</Pressable>
+						}
+						title="Add a box"
+						intro="Is this box already working in Ateam for Mac, or are you setting up a new one?"
+						onScan={openScanner}
+						onPasteLink={offerPairLink}
+						onPasteError={setError}
+						onCreate={() => setConnectScreen("create")}
+						creating={making && making.step !== "done" ? making.name : null}
+						onHaveBox={() => addBox("choose")}
+						onDemo={null}
+						error={error}
+						scanner={null}
+					/>
+				);
+			}
+			if (connectScreen === "list" && boxes.length === 0) {
+				return (
+					<GetStartedScreen
+						leading={leading}
+						onScan={openScanner}
+						onPasteLink={offerPairLink}
+						onPasteError={setError}
+						onCreate={() => setConnectScreen("create")}
+						creating={making && making.step !== "done" ? making.name : null}
+						onHaveBox={() => addBox("list")}
+						onDemo={() => void startDemo()}
+						error={error}
+						scanner={null}
+					/>
+				);
+			}
+			if (connectScreen === "list") {
+				return (
+					<BoxesScreen
+						leading={leading}
+						settingUp={
+							making?.serverId && making.step !== "done"
+								? { key: boxKey(making.box), onOpen: () => setConnectScreen("create") }
+								: null
+						}
+						boxes={boxes}
+						links={links}
+						leadKey={leadKey}
+						onCancel={(box) => link.cancel(boxKey(box))}
+						error={error}
+						connected={anyLive}
+						openKey={swipeOpenKey}
+						onSwipeOpen={setSwipeOpenKey}
+						onConnect={(box) => void openBox(box)}
+						onEdit={(box) => void editBox(box)}
+						onSetProvider={(box) =>
+							void editBox(box, "Pick the provider this box runs on and enter its name there.")
+						}
+						onRemove={onRemoveBox}
+						onLeadBox={shared ? undefined : onLeadBox}
+						onAdd={() => {
+							setError(null);
+							setConnectScreen("choose");
+						}}
+						onDemo={() => void startDemo()}
+						onPreview={(box) => {
+							setPreviewKey(boxKey(box));
+							setPreviewOpen(true);
+							setView("board");
+						}}
+						onBoxTerminal={(box) => {
+							setView("board");
+							setOpenTask(null);
+							setBoxTerminalKey(boxKey(box));
+						}}
+						onSettings={(box) => {
+							setSwipeOpenKey(null);
+							setBoxSettingsKey(boxKey(box));
+						}}
+						onPair={(box, code) => pairBox(box, code)}
+						onScan={openScanner}
+						scanner={null}
+					/>
+				);
+			}
+			return (
+				<ConnectionScreen
+					sshForm={sshForm}
+					sshSetup={formSetup}
+					onSSHChange={(value) => {
+						if (value.enabled !== sshForm.enabled) setPort(value.enabled ? "22" : "8787");
+						setSSHForm(value);
+					}}
+					host={host}
+					port={port}
+					setHost={(h) => {
+						setInlinePairBox(null);
+						setHost(h);
+					}}
+					setPort={setPort}
+					onConnect={() => void onConnect()}
+					onBackToList={() => {
+						setInlinePairBox(null);
+						setEditingKey(null);
+						setError(null);
+						setConnectScreen(formReturnTo);
+					}}
+					backLabel={formReturnTo === "list" && boxes.length > 0 ? "‹ Boxes" : "‹ Back"}
+					canDisconnect={anyLive && boxes.length === 0}
+					editing={editingKey !== null}
+					onDisconnect={onLeaveDemo}
 					onDemo={() => void startDemo()}
+					connecting={formBusy}
+					connected={anyLive}
 					error={error}
-					scanner={scanner}
-				/>
-			);
-		}
-		if (connectScreen === "list") {
-			return (
-				<BoxesScreen
-					leading={leading}
-					settingUp={
-						making?.serverId && making.step !== "done"
-							? { key: boxKey(making.box), onOpen: () => setConnectScreen("create") }
+					providerId={providerId}
+					onPickProvider={(id) => void onPickProvider(id)}
+					boxValues={boxValues}
+					setBoxValue={setBoxValue}
+					accountSaved={accountSaved}
+					onSaveAccount={onSaveAccount}
+					onRemoveAccount={(def) => void onRemoveAccount(def)}
+					waking={waking}
+					notice={formNotice}
+					alwaysOn={formAlwaysOn}
+					onAlwaysOn={(on) => {
+						setFormAlwaysOn(on);
+						setFormAlwaysOnPicked(true);
+					}}
+					onScan={editingKey === null ? openScanner : null}
+					pairingBox={inlinePairBox}
+					onPairInline={
+						inlinePairBox
+							? async (code) => {
+									const key = boxKey(inlinePairBox);
+									await pairBox(inlinePairBox, code, true);
+									setInlinePairBox(null);
+									setEditingKey(null);
+									setConnectScreen("list");
+									landOnBoxes([key], { offerFinish: true });
+								}
 							: null
 					}
-					boxes={boxes}
-					links={links}
-					leadKey={leadKey}
-					onCancel={(box) => link.cancel(boxKey(box))}
-					error={error}
-					connected={anyLive}
-					openKey={swipeOpenKey}
-					onSwipeOpen={setSwipeOpenKey}
-					onConnect={(box) => void openBox(box)}
-					onEdit={(box) => void editBox(box)}
-					onSetProvider={(box) =>
-						void editBox(box, "Pick the provider this box runs on and enter its name there.")
-					}
-					onRemove={onRemoveBox}
-					onLeadBox={onLeadBox}
-					onAdd={addBox}
-					onDemo={() => void startDemo()}
-					onBoxTerminal={(box) => {
-						setView("board");
-						setOpenTask(null);
-						setBoxTerminalKey(boxKey(box));
-					}}
-					onSettings={(box) => {
-						setSwipeOpenKey(null);
-						setBoxSettingsKey(boxKey(box));
-					}}
-					onPair={(box, code) => pairBox(box, code)}
-					onScan={openScanner}
-					scanner={scanner}
+					scanner={null}
 				/>
 			);
 		}
-		return (
-			<ConnectionScreen
-				host={host}
-				port={port}
-				setHost={setHost}
-				setPort={setPort}
-				onConnect={() => void onConnect()}
-				onBackToList={() => {
-					setEditingKey(null);
-					setError(null);
-					setConnectScreen("list");
-				}}
-				backLabel={boxes.length > 0 ? "‹ Boxes" : "‹ Back"}
-				canDisconnect={anyLive && boxes.length === 0}
-				onCreate={editingKey === null ? () => setConnectScreen("create") : null}
-				editing={editingKey !== null}
-				onDisconnect={onLeaveDemo}
-				onDemo={() => void startDemo()}
-				connecting={formBusy}
-				connected={anyLive}
-				error={error}
-				providerId={providerId}
-				onPickProvider={(id) => void onPickProvider(id)}
-				boxValues={boxValues}
-				setBoxValue={setBoxValue}
-				accountSaved={accountSaved}
-				onSaveAccount={onSaveAccount}
-				onRemoveAccount={(def) => void onRemoveAccount(def)}
-				waking={waking}
-				notice={formNotice}
-				alwaysOn={formAlwaysOn}
-				onAlwaysOn={(on) => {
-					setFormAlwaysOn(on);
-					setFormAlwaysOnPicked(true);
-				}}
-				onScan={editingKey === null ? openScanner : null}
-				scanner={scanner}
-			/>
-		);
-	}
 
-	// The first live box on another Ateam than this app, whose banner isn't dismissed.
-	// An older box always says so (Update box fixes it). A newer one only when it can't
-	// serve this app (below its MIN_CLIENT_PROTOCOL floor): above the floor the app
-	// works on without the newer features, so an ordinary engine release never asks for
-	// an Ateam Go that isn't on the App Store yet.
-	const skewKey =
-		[...boxes.map(boxKey), ...(demo.current ? [DEMO] : [])].find((k) => {
-			const l = links[k];
-			if (l?.state !== "live" || l.version === null || skewDismissed[k] === l.version) {
-				return false;
-			}
-			if (l.version < PROTOCOL_VERSION) return true;
-			return clientBelowFloor(PROTOCOL_VERSION, {
-				protocolVersion: l.version,
-				...(l.minClient !== null ? { minClient: l.minClient } : {}),
-			});
-		}) ?? null;
-	const skewVersion = skewKey ? links[skewKey]?.version : null;
-	const notice =
-		skewKey && skewVersion != null
-			? {
-					label: multi ? labelOf(skewKey) : null,
-					version: skewVersion,
-					atLatest: atLatest[skewKey] ?? false,
-					updating: updatingKey === skewKey,
-					error: updateError?.key === skewKey ? updateError.message : null,
-					onUpdate: () => void updateBox(skewKey),
-					onDismiss: () => {
-						setSkewDismissed((cur) => ({ ...cur, [skewKey]: skewVersion }));
-						void saveDismissedSkew(boxByKey(skewKey)?.host ?? "", skewVersion);
-					},
+		// The first live box on another Ateam than this app, whose banner isn't dismissed.
+		// An older box always says so (Update box fixes it). A newer one only when it can't
+		// serve this app (below its MIN_CLIENT_PROTOCOL floor): above the floor the app
+		// works on without the newer features, so an ordinary engine release never asks for
+		// an Ateam Go that isn't on the App Store yet.
+		const skewKey =
+			[...boxes.map(boxKey), ...(demo.current ? [DEMO] : [])].find((k) => {
+				const l = links[k];
+				if (l?.state !== "live" || l.version === null || skewDismissed[k] === l.version) {
+					return false;
 				}
-			: null;
-
-	const openLink = linkOf(openOwner);
-	const termLink = linkOf(boxTerminalKey);
-	const leadLink = linkOf(leadKey);
-	return (
-		<>
-			<Shell
-				sidebarCollapsed={sidebarCollapsed === true}
-				onToggleSidebar={() => {
-					const next = !sidebarCollapsed;
-					setSidebarCollapsed(next);
-					void saveSidebarCollapsed(next);
-				}}
-				connColor={anyLive ? C.green : C.faint}
-				projects={projectRows}
-				selectedKey={selectedKey}
-				onSelectProject={selectProject}
-				agents={(runOnKey ? agentsByBox[runOnKey] : undefined) ?? []}
-				tasks={tasks}
-				shown={shown}
-				placeOf={placeOf}
-				loading={loading}
-				creating={creating}
-				snack={
-					startedTask ? `Started ${startedTask.name}` : leadSent ? "Sent to the Lead" : failure
-				}
-				onOpenSnack={() => {
-					// The list copy has the launch's newer status, if it has arrived.
-					if (startedTask) setOpenTask(tasks.find((t) => t.id === startedTask.id) ?? startedTask);
-					else if (leadSent) setLeadOpen(true);
-					setStartedTask(null);
-					setLeadSent(false);
-					setFailure(null);
-				}}
-				onDismissSnack={() => {
-					setStartedTask(null);
-					setLeadSent(false);
-					setFailure(null);
-				}}
-				composerLead={leadClient ?? undefined}
-				onLeadSent={(open) => {
-					if (!open) return setLeadSent(true);
-					// The chat streams the answer; it covers the tabs, so close what covers it.
-					setOpenTask(null);
-					setBoxTerminalKey(null);
-					setLeadOpen(true);
-				}}
-				runOn={runOn}
-				onOpenConnection={() => {
-					setView("connect");
-					setConnectScreen("list");
-				}}
-				onOpenTask={setOpenTask}
-				onCreate={(input) => void onCreate(input)}
-				onAddProject={onAddProject}
-				notice={notice}
-				api={board}
-				tab={tab}
-				onTab={setTab}
-				loops={loops.filter((l) => l.projectId !== null && memberIds.has(l.projectId))}
-				onNewLoop={() => setLoopForm({ editing: null })}
-				onEditLoop={(l) => setLoopForm({ editing: l })}
-				onLoopsChanged={() => void refreshLoops()}
-				openTask={openTask}
-				openTaskView={{
-					// A task no read has placed yet goes through the board, which routes it.
-					api: openOwner ? (link.conn(openOwner)?.api ?? null) : board,
-					gen: openLink.gen,
-					status: activeLabel(openLink.steps),
-					wakeError: openLink.wakeError,
-				}}
-				openTaskFocus={openTaskFocus}
-				onCloseTask={() => {
-					setOpenTask(null);
-					setOpenTaskFocus(false);
-				}}
-				onExpandTask={(t) => {
-					setOpenTaskFocus(true);
-					setOpenTask(t);
-				}}
-				boxTerminal={
-					boxTerminalKey
-						? {
-								title: multi ? `${labelOf(boxTerminalKey)} terminal` : "Box terminal",
-								api: link.conn(boxTerminalKey)?.api ?? null,
-								gen: termLink.gen,
-								status: activeLabel(termLink.steps),
-								wakeError: termLink.wakeError,
-								onUpdateBox: () => void updateBox(boxTerminalKey),
-								updating: updatingKey === boxTerminalKey,
-								updateError: updateError?.key === boxTerminalKey ? updateError.message : null,
-								boxAtLatest: atLatest[boxTerminalKey] ?? false,
-								run: boxTerminalRun,
-								onRan: () => setBoxTerminalRun(null),
-							}
-						: null
-				}
-				onCloseBoxTerminal={() => setBoxTerminalKey(null)}
-				lead={leadClient}
-				leadLabel={multi && leadKey ? labelOf(leadKey) : null}
-				leadView={
-					leadOpen && leadKey && !leadConn
-						? {
-								title: multi ? `Lead on ${labelOf(leadKey)}` : "Lead",
-								api: null,
-								gen: leadLink.gen,
-								status: activeLabel(leadLink.steps),
-								wakeError: leadLink.wakeError,
-							}
-						: null
-				}
-				boxVersion={leadVersion}
-				leadOpen={leadOpen}
-				onLead={setLeadOpen}
-				leadBadge={leadBadge}
-				onUpdateLeadBox={() => {
-					if (leadKey) void updateBox(leadKey);
-				}}
-				updatingLeadBox={leadKey !== null && updatingKey === leadKey}
-				// The call's session is opened with the Lead box's own key (lead:callStart).
-				// A box too old to say (no `openAi` status) is left to the call to explain.
-				callKeyMissing={
-					leadConn && !demo.current
-						? async () => {
-								const keys = await leadConn.api.credentials.get();
-								return keys.openAi !== undefined && !keys.openAi.set;
-							}
-						: undefined
-				}
-				onAddCallKey={leadKey && !demo.current ? () => openAiKeys(leadKey) : undefined}
-				onStartProposal={(item) => {
-					if (item.proposal.kind === "task") return setProposalSheet(item);
-					const p = item.proposal;
-					setLoopForm({
-						editing: null,
-						proposal: {
-							id: item.id,
-							projectId: item.projectId,
-							draft: {
-								name: p.name,
-								prompt: p.prompt,
-								agentId: p.agentId,
-								followUp: p.followUp,
-								everyMinutes: p.everyMinutes,
-								dailyAt: p.dailyAt,
-								yolo: p.yolo,
-							},
+				if (l.version < PROTOCOL_VERSION) return true;
+				return clientBelowFloor(PROTOCOL_VERSION, {
+					protocolVersion: l.version,
+					...(l.minClient !== null ? { minClient: l.minClient } : {}),
+				});
+			}) ?? null;
+		const skewVersion = skewKey ? links[skewKey]?.version : null;
+		const notice =
+			skewKey && skewVersion != null
+				? {
+						label: multi ? labelOf(skewKey) : null,
+						version: skewVersion,
+						atLatest: atLatest[skewKey] ?? false,
+						updating: updatingKey === skewKey,
+						error: updateError?.key === skewKey ? updateError.message : null,
+						onUpdate: () => void updateBox(skewKey),
+						onDismiss: () => {
+							setSkewDismissed((cur) => ({ ...cur, [skewKey]: skewVersion }));
+							void saveDismissedSkew(boxByKey(skewKey)?.host ?? "", skewVersion);
 						},
-					});
-				}}
-			/>
-			{proposalSheet && leadConn && (
-				<ProposalSheet
-					item={proposalSheet}
-					agents={(leadKey ? agentsByBox[leadKey] : undefined) ?? []}
-					onClose={() => setProposalSheet(null)}
-					onStart={async (input) => {
-						const c = leadConn;
-						// The proposal is the Lead box's, and so is its project: the board routes there.
-						const task = await board.tasks.create({
-							projectId: input.projectId,
-							name: input.name,
-							agentId: input.agentId,
+					}
+				: null;
+
+		const openLink = linkOf(openOwner);
+		const termLink = linkOf(boxTerminalKey);
+		const leadLink = linkOf(leadKey);
+		return (
+			<>
+				<Shell
+					taskPreferences={taskPreferences}
+					sidebarCollapsed={sidebarCollapsed === true}
+					onToggleSidebar={() => {
+						const next = !sidebarCollapsed;
+						setSidebarCollapsed(next);
+						void saveSidebarCollapsed(next);
+					}}
+					connColor={
+						demo.current
+							? C.amber
+							: health === "up"
+								? C.green
+								: health === "partial"
+									? C.amber
+									: C.faint
+					}
+					connLabel={demo.current ? "Demo" : health === "down" ? "Offline" : null}
+					projects={projectRows}
+					selectedKey={selectedKey}
+					allProjects={scopeAll}
+					onSelectProject={selectProject}
+					onSelectAllProjects={selectAllProjects}
+					onTargetProject={targetProject}
+					agents={(runOnKey ? agentsByBox[runOnKey] : undefined) ?? []}
+					effortProjectId={
+						runOnMember && boxSupports("agentEffort", linkOf(runOnKey).version ?? 0)
+							? runOnMember.projectId
+							: undefined
+					}
+					tasks={tasks}
+					shown={shown}
+					placeOf={placeOf}
+					loading={loading}
+					creating={creating}
+					onNewTask={() => setNewTaskSeq((n) => n + 1)}
+					newTaskSeq={newTaskSeq}
+					onTaskGone={dropTask}
+					launchEffortNotice={
+						startedTask?.fallback && startedTask.task.id === openTask?.id
+							? `Effort: ${startedTask.fallback}`
+							: undefined
+					}
+					snack={
+						startedTask
+							? `Started ${startedTask.task.name}${startedTask.fallback ? ` · Effort: ${startedTask.fallback}` : ""}`
+							: leadSent
+								? "Sent to the Lead"
+								: asked
+					}
+					onOpenSnack={() => {
+						// The list copy has the launch's newer status, if it has arrived.
+						if (startedTask)
+							setOpenTask(tasks.find((t) => t.id === startedTask.task.id) ?? startedTask.task);
+						else if (leadSent || asked) setLeadOpen(true);
+						setStartedTask(null);
+						setLeadSent(false);
+						setAsked(null);
+					}}
+					onDismissSnack={() => {
+						setStartedTask(null);
+						setLeadSent(false);
+						setAsked(null);
+					}}
+					composerLead={shared?.readOnly ? undefined : (leadClient ?? undefined)}
+					onLeadSent={(open) => {
+						if (!open) return setLeadSent(true);
+						// The chat streams the answer; it covers the tabs, so close what covers it.
+						setOpenTask(null);
+						setBoxTerminalKey(null);
+						setLeadOpen(true);
+					}}
+					runOn={runOn}
+					onOpenConnection={() => {
+						setView("connect");
+						setConnectScreen("list");
+					}}
+					onOpenTask={setOpenTask}
+					onCreate={onCreate}
+					onAddProject={onAddProject}
+					notice={notice}
+					api={board}
+					apiForTask={(taskId) => {
+						const owner = fleet.ownerOf(taskId);
+						return owner ? (link.conn(owner)?.api ?? null) : null;
+					}}
+					tab={tab}
+					onTab={setTab}
+					loops={loops.filter((l) => l.projectId !== null && memberIds.has(l.projectId))}
+					onNewLoop={() => setLoopForm({ editing: null })}
+					onEditLoop={(l) => setLoopForm({ editing: l })}
+					onLoopsChanged={() => void refreshLoops()}
+					openTask={openTask}
+					openTaskView={{
+						// A task no read has placed yet goes through the board, which routes it.
+						api: openOwner ? (link.conn(openOwner)?.api ?? null) : board,
+						gen: openLink.gen,
+						status: activeLabel(openLink.steps),
+						wakeError: openLink.wakeError,
+						// Every box is named here, the Lead's too: an open task has no
+						// neighbours to tell it apart from.
+						box: multi && openOwner ? labelOf(openOwner) : null,
+					}}
+					openTaskFocus={openTaskFocus}
+					onCloseTask={() => {
+						setOpenTask(null);
+						setOpenTaskFocus(false);
+					}}
+					onExpandTask={(t) => {
+						setOpenTaskFocus(true);
+						setOpenTask(t);
+					}}
+					boxTerminal={
+						boxTerminalKey
+							? {
+									title: multi ? `${labelOf(boxTerminalKey)} terminal` : "Box terminal",
+									api: link.conn(boxTerminalKey)?.api ?? null,
+									gen: termLink.gen,
+									status: activeLabel(termLink.steps),
+									wakeError: termLink.wakeError,
+									onUpdateBox: () => void updateBox(boxTerminalKey),
+									updating: updatingKey === boxTerminalKey,
+									updateError: updateError?.key === boxTerminalKey ? updateError.message : null,
+									boxAtLatest: atLatest[boxTerminalKey] ?? false,
+									run: boxTerminalRun,
+									onRan: () => setBoxTerminalRun(null),
+								}
+							: null
+					}
+					onCloseBoxTerminal={() => setBoxTerminalKey(null)}
+					lead={leadClient}
+					leadLabel={shared?.label ?? (multi && leadKey ? labelOf(leadKey) : null)}
+					leadNotice={shared?.notice}
+					mainChat={mainChat}
+					leadReadOnly={shared?.readOnly}
+					historyVersion={shared?.historyVersion}
+					relaySession={shared?.relaySession}
+					leadHistoryToggle={
+						viewingHistory || history
+							? {
+									label: viewingHistory ? "Back to fallback chat" : "View main conversation",
+									run: () => setViewHistory(viewingHistory ? null : history!.pairId),
+								}
+							: undefined
+					}
+					leadControl={
+						control && {
+							label: control.label,
+							run: async () => {
+								const conn = link.conn(control.key);
+								if (!conn) throw new Error("Reconnect the fallback to switch the Lead.");
+								await withTimeout(
+									conn.rpc.call(LEAD_ROLE.control, [control.pairId, control.target]),
+									5_000,
+									"the fallback",
+								);
+							},
+						}
+					}
+					leadChatKey={chatKey}
+					leadView={
+						leadOpen && leadKey && !leadConn
+							? {
+									title: multi ? `Lead on ${labelOf(leadKey)}` : "Lead",
+									api: null,
+									gen: leadLink.gen,
+									status: activeLabel(leadLink.steps),
+									wakeError: leadLink.wakeError,
+								}
+							: null
+					}
+					boxVersion={leadVersion}
+					leadOpen={leadOpen}
+					onLead={setLeadOpen}
+					leadBadge={leadBadge}
+					onUpdateLeadBox={() => {
+						if (leadKey) void updateBox(leadKey);
+					}}
+					updatingLeadBox={leadKey !== null && updatingKey === leadKey}
+					// The call's session is opened with the Lead box's own key (lead:callStart).
+					// A box too old to say (no `openAi` status) is left to the call to explain.
+					callKeyMissing={
+						leadConn && !mainChat && !demo.current
+							? async () => {
+									const keys = await leadConn.api.credentials.get();
+									return keys.openAi !== undefined && !keys.openAi.set;
+								}
+							: undefined
+					}
+					onAddCallKey={
+						leadKey && !mainChat && !demo.current ? () => openAiKeys(leadKey) : undefined
+					}
+					onAnswerQuestion={mainChat ? answerTaskQuestion : undefined}
+					onStartProposal={(item) => {
+						if (!leadKey) return;
+						const ownerKey = relayId ? fleet.ownerOf(item.projectId) : leadKey;
+						if (!ownerKey) {
+							Alert.alert(
+								"Open on the main machine",
+								"This project lives on the main machine and is not connected directly to your phone. Open Ateam there to start this proposal.",
+							);
+							return;
+						}
+						if (relayId && item.proposal.kind === "task" && (item.files?.length ?? 0) > 0) {
+							Alert.alert(
+								"Open on the main machine",
+								"This proposal includes files stored on the main machine. Open Ateam there to start it.",
+							);
+							return;
+						}
+						if (item.proposal.kind === "task")
+							return setProposalSheet({
+								...item,
+								source: ownerKey,
+								...(relayId && { relaySource: leadKey, relayId }),
+							});
+						const p = item.proposal;
+						setLoopForm({
+							editing: null,
+							proposal: {
+								id: item.id,
+								source: ownerKey,
+								...(relayId && { relaySource: leadKey, relayId }),
+								projectId: item.projectId,
+								draft: {
+									name: p.name,
+									prompt: p.prompt,
+									agentId: p.agentId,
+									followUp: p.followUp,
+									everyMinutes: p.everyMinutes,
+									dailyAt: p.dailyAt,
+									yolo: p.yolo,
+								},
+							},
 						});
-						await board.pty.spawnAgent({
-							taskId: task.id,
-							agentId: input.agentId,
-							yolo: input.yolo,
-							prompt: input.prompt,
-							...(input.files.length ? { files: input.files } : {}),
-						});
-						void c.lead.proposalCreated(proposalSheet.id, task.id).catch(() => {});
-						setTasks((prev) => (prev.some((t) => t.id === task.id) ? prev : [task, ...prev]));
-						setProposalSheet(null);
-						const card = cards.find((k) => k.members.some((m) => m.projectId === input.projectId));
-						if (card) selectProject(card.key);
-						// The task's terminal covers the chat; closing it comes back to the Lead.
-						setOpenTask(task);
 					}}
 				/>
-			)}
-			{loopForm && (
-				<LoopForm
-					api={board}
-					agents={(runOnKey ? agentsByBox[runOnKey] : undefined) ?? []}
-					projectId={loopForm.proposal?.projectId ?? runOnMember?.projectId ?? null}
-					boxProtocol={
-						linkOf(
-							loopForm.proposal
-								? leadKey
+				{proposalSheet && (
+					<ProposalSheet
+						preferences={taskPreferences}
+						item={proposalSheet}
+						api={board}
+						agents={agentsByBox[proposalSheet.source] ?? []}
+						onClose={() => setProposalSheet(null)}
+						onStart={async (input) => {
+							const c = link.conn(proposalSheet.source);
+							if (!c) throw new Error("Reconnect the box that owns this project.");
+							if (
+								proposalSheet.relayId &&
+								!relayCanControl(proposalSheet.relayId, proposalSheet.relaySource)
+							)
+								throw new Error(
+									"The main Lead connection changed, so reopen this proposal if it is still active.",
+								);
+							const relayConn = proposalSheet.relayId
+								? proposalSheet.relaySource
+									? link.conn(proposalSheet.relaySource)
+									: null
+								: null;
+							if (proposalSheet.relayId && !relayConn)
+								throw new Error("Reconnect the fallback box before starting this proposal.");
+							const agentId = agentsByBox[proposalSheet.source]?.length
+								? input.agentId
+								: taskAgentOnBox(input.agentId, c.info.agents);
+							// The proposal's project lives on `proposalSheet.source`: the board routes there.
+							const task = await board.tasks.create({
+								projectId: input.projectId,
+								name: input.name,
+								agentId,
+							});
+							const started = await board.pty.spawnAgent({
+								taskId: task.id,
+								agentId,
+								effort: input.effort,
+								yolo: input.yolo,
+								prompt: input.prompt,
+								...(input.files.length ? { files: input.files } : {}),
+							});
+							if (input.effort && input.effort !== started.effort) {
+								setStartedTask({ task, fallback: effortLabel(started.effort ?? null) });
+							}
+							if (proposalSheet.relayId) {
+								const liveRelay = proposalSheet.relaySource
+									? link.conn(proposalSheet.relaySource)
+									: null;
+								if (!liveRelay) {
+									Alert.alert(
+										"Task started",
+										"The task started, but the fallback disconnected before the main Lead could mark the proposal as accepted.",
+									);
+								} else {
+									void mainChatClient(liveRelay.rpc, proposalSheet.relayId)
+										.proposalCreated(proposalSheet.id, task.id)
+										.catch(() => {
+											Alert.alert(
+												"Task started",
+												"The task started, but the main Lead could not be notified that this proposal was accepted.",
+											);
+										});
+								}
+							} else {
+								void c.lead.proposalCreated(proposalSheet.id, task.id).catch(() => {});
+							}
+							setTasks((prev) => (prev.some((t) => t.id === task.id) ? prev : [task, ...prev]));
+							setProposalSheet(null);
+							const card = cards.find((k) =>
+								k.members.some((m) => m.projectId === input.projectId),
+							);
+							if (card) selectProject(card.key);
+							// The task's terminal covers the chat; closing it comes back to the Lead.
+							setOpenTask(task);
+						}}
+					/>
+				)}
+				{loopForm && (
+					<LoopForm
+						api={board}
+						agents={(() => {
+							const key = loopForm.proposal
+								? loopForm.proposal.source
 								: loopForm.editing
 									? fleet.ownerOf(loopForm.editing.id)
-									: runOnKey,
-						).version ?? PROTOCOL_VERSION
-					}
-					editing={loopForm.editing}
-					draft={loopForm.proposal?.draft}
-					onClose={() => setLoopForm(null)}
-					onSaved={() => {
-						const from = loopForm.proposal;
-						if (from) void leadConn?.lead.proposalCreated(from.id).catch(() => {});
-						setLoopForm(null);
-						void refreshLoops();
-					}}
+									: runOnKey;
+							return (key ? agentsByBox[key] : undefined) ?? [];
+						})()}
+						projectId={loopForm.proposal?.projectId ?? runOnMember?.projectId ?? null}
+						projectPicker={
+							scopeAll && projectRows.length > 1
+								? { options: projectRows, value: selectedKey, onChange: targetProject }
+								: undefined
+						}
+						boxProtocol={
+							linkOf(
+								loopForm.proposal
+									? loopForm.proposal.source
+									: loopForm.editing
+										? fleet.ownerOf(loopForm.editing.id)
+										: runOnKey,
+							).version ?? PROTOCOL_VERSION
+						}
+						editing={loopForm.editing}
+						draft={loopForm.proposal?.draft}
+						onClose={() => setLoopForm(null)}
+						onSaved={() => {
+							const from = loopForm.proposal;
+							if (from) {
+								if (from.relayId) {
+									const relayConn = from.relaySource ? link.conn(from.relaySource) : null;
+									if (!relayConn) {
+										Alert.alert(
+											"Loop saved",
+											"The loop was saved, but the fallback disconnected before the main Lead could mark the proposal as accepted.",
+										);
+									} else {
+										void mainChatClient(relayConn.rpc, from.relayId)
+											.proposalCreated(from.id)
+											.catch(() => {
+												Alert.alert(
+													"Loop saved",
+													"The loop was saved, but the main Lead could not be notified that this proposal was accepted.",
+												);
+											});
+									}
+								} else {
+									void link
+										.conn(from.source)
+										?.lead.proposalCreated(from.id)
+										.catch(() => {});
+								}
+							}
+							setLoopForm(null);
+							void refreshLoops();
+						}}
+					/>
+				)}
+				{sshPreview && (
+					<SSHPreview
+						connection={link.conn(sshPreview.key)}
+						port={sshPreview.port}
+						onClose={() => setSSHPreview(null)}
+					/>
+				)}
+				<PreviewModal
+					ssh={Boolean(boxByKey(previewKey ?? runOnKey ?? link.liveKeys()[0] ?? "")?.ssh)}
+					visible={previewOpen}
+					host={(() => {
+						const key = previewKey ?? runOnKey ?? link.liveKeys()[0] ?? null;
+						return key ? (boxByKey(key)?.host ?? null) : null;
+					})()}
+					port={previewPort}
+					setPort={setPreviewPort}
+					onOpen={openPreview}
+					onClose={() => setPreviewOpen(false)}
 				/>
-			)}
-			<PreviewModal
-				visible={previewOpen}
-				host={(() => {
-					const key = runOnKey ?? link.liveKeys()[0] ?? null;
-					return key ? (boxByKey(key)?.host ?? null) : null;
-				})()}
-				port={previewPort}
-				setPort={setPreviewPort}
-				onOpen={openPreview}
-				onClose={() => setPreviewOpen(false)}
-			/>
+			</>
+		);
+	})();
+
+	return (
+		<>
+			{screen}
+			{scanner}
+			{!consentOpen && pairSheet}
+			<AttachmentSheetHost />
 		</>
 	);
 }
@@ -2999,6 +4421,7 @@ const styles = StyleSheet.create({
 	shellRoot: { flex: 1, backgroundColor: C.bg },
 	shellColumns: { flex: 1, flexDirection: "row" },
 	shellMain: { flex: 1, minWidth: 0 },
+	edgeSwipeWrap: { flex: 1, backgroundColor: C.bg },
 	sidebar: {
 		width: SIDEBAR_WIDTH,
 		paddingTop: STATUS_BAR,
@@ -3007,6 +4430,76 @@ const styles = StyleSheet.create({
 		borderRightColor: C.line,
 	},
 	topBar: { position: "absolute", top: 0, left: 0, right: 0, zIndex: 10, paddingTop: STATUS_BAR },
+	boxPopWrap: {
+		position: "absolute",
+		top: STATUS_BAR + 38,
+		left: 12,
+		zIndex: 30,
+	},
+	boxPopPill: {
+		borderRadius: 999,
+		backgroundColor: C.sunken,
+		borderWidth: StyleSheet.hairlineWidth,
+		borderColor: C.line,
+		shadowColor: "#000",
+		shadowOpacity: 0.45,
+		shadowRadius: 12,
+		shadowOffset: { width: 0, height: 4 },
+	},
+	boxPopHit: {
+		flexDirection: "row",
+		alignItems: "center",
+		gap: 7,
+		paddingHorizontal: 12,
+		height: 36,
+	},
+	boxPopText: { color: C.ink, fontSize: 13, fontWeight: "600" },
+	bottomBar: {
+		position: "absolute",
+		bottom: 0,
+		left: 0,
+		right: 0,
+		zIndex: 10,
+		paddingTop: 8,
+		paddingBottom: 28,
+	},
+	missionSnackWrap: {
+		position: "absolute",
+		bottom: 140,
+		left: 0,
+		right: 0,
+		zIndex: 12,
+	},
+	bottomDock: {
+		flexDirection: "row",
+		alignItems: "center",
+		justifyContent: "center",
+		gap: 8,
+		paddingHorizontal: 12,
+	},
+	plusBubble: {
+		width: TAB_PILL_HEIGHT,
+		height: TAB_PILL_HEIGHT,
+		borderRadius: 999,
+		backgroundColor: C.sunken,
+		borderWidth: StyleSheet.hairlineWidth,
+		borderColor: C.line,
+		shadowColor: "#000",
+		shadowOpacity: 0.45,
+		shadowRadius: 12,
+		shadowOffset: { width: 0, height: 4 },
+	},
+	plusHit: { flex: 1, alignItems: "center", justifyContent: "center" },
+	composerOverlay: {
+		position: "absolute",
+		top: 0,
+		left: 0,
+		right: 0,
+		bottom: 0,
+		zIndex: 20,
+	},
+	composerBackdrop: { ...StyleSheet.absoluteFillObject, backgroundColor: "rgba(0,0,0,0.35)" },
+	composerSheet: { position: "absolute", left: 0, right: 0, bottom: 0 },
 
 	// logo mark (icon.svg redrawn) — connection screen only
 	logo: {
@@ -3034,12 +4527,32 @@ const styles = StyleSheet.create({
 	},
 	sidebarToggle: { width: 44, height: 44, alignItems: "center", justifyContent: "center" },
 	sidebarRail: { width: SIDEBAR_RAIL_WIDTH },
-	sidebarHeader: { height: 44, paddingHorizontal: 6, alignItems: "flex-end" },
-	sidebarHeaderRail: { alignItems: "center" },
-	statusHit: { width: 44, alignItems: "flex-start", justifyContent: "center" },
-	statusDot: { width: 12, height: 12, borderRadius: 6 },
+	sidebarHeader: {
+		height: 44,
+		paddingHorizontal: 6,
+		flexDirection: "row",
+		alignItems: "center",
+		justifyContent: "flex-end",
+	},
+	sidebarHeaderRail: { justifyContent: "center" },
+	// Its name starts where the task rows' icons do.
+	sidebarSwitcher: { flex: 1, minWidth: 0, paddingHorizontal: 8 },
+	statusHit: { minWidth: 44, height: 44, alignItems: "flex-start", justifyContent: "center" },
+	statusHitLabeled: { minWidth: 72 },
+	statusPill: {
+		flexDirection: "row",
+		alignItems: "center",
+		gap: 6,
+		height: 30,
+		paddingHorizontal: 10,
+		borderRadius: 999,
+		backgroundColor: C.sunken,
+		borderWidth: StyleSheet.hairlineWidth,
+		borderColor: C.line,
+	},
+	statusPillText: { color: C.ink, fontSize: 12.5, fontWeight: "600" },
 	headerCenter: { flex: 1, alignItems: "center" },
-	cornerHit: { width: 44, alignItems: "flex-end", justifyContent: "center" },
+	cornerHit: { minWidth: 44, height: 44, alignItems: "flex-end", justifyContent: "center" },
 	// On the bubble's top-right shoulder, ringed in the header's colour so it
 	// reads apart from the outline.
 	leadDot: {
@@ -3161,15 +4674,47 @@ const styles = StyleSheet.create({
 	// connection form
 	formContent: { padding: 16, paddingTop: 20, paddingBottom: 40 },
 	formCard: { backgroundColor: C.surface, borderWidth: 1, borderColor: C.line, borderRadius: 10 },
-	scanRow: {
+	pairShortcutTitle: { color: C.ink, fontSize: 15, fontWeight: "700" },
+	pairShortcutSub: { color: C.muted, fontSize: 13, lineHeight: 18 },
+	inlinePairCard: {
+		padding: 14,
+		gap: 10,
+		marginTop: 14,
+		borderColor: C.ink,
+	},
+	inlinePairRow: { flexDirection: "row", alignItems: "center", gap: 8 },
+	inlinePairInput: {
+		flex: 1,
+		color: C.ink,
+		fontSize: 15,
+		fontWeight: "600",
+		letterSpacing: 1,
+		backgroundColor: C.sunken,
+		borderWidth: 1,
+		borderColor: C.line,
+		borderRadius: 8,
+		paddingHorizontal: 12,
+		paddingVertical: 10,
+	},
+	inlinePairOff: { opacity: 0.45 },
+	inlineScanBtn: {
+		width: 40,
+		height: 40,
+		borderRadius: 8,
+		backgroundColor: C.sunken,
+		borderWidth: 1,
+		borderColor: C.line,
+		alignItems: "center",
+		justifyContent: "center",
+	},
+	advancedToggle: {
 		flexDirection: "row",
 		alignItems: "center",
-		gap: 12,
-		paddingHorizontal: 14,
-		paddingVertical: 12,
-		marginBottom: 18,
+		gap: 6,
+		paddingVertical: 14,
+		paddingHorizontal: 2,
 	},
-	scanText: { flex: 1, color: C.ink, fontSize: 14, lineHeight: 20 },
+	advancedToggleText: { color: C.muted, fontSize: 13, fontWeight: "600" },
 	fieldRow: {
 		flexDirection: "row",
 		alignItems: "center",
@@ -3196,6 +4741,19 @@ const styles = StyleSheet.create({
 		padding: 12,
 		marginTop: 16,
 	},
+	connectingBanner: {
+		flexDirection: "row",
+		alignItems: "center",
+		gap: 10,
+		backgroundColor: C.surface,
+		borderWidth: 1,
+		borderColor: C.line,
+		borderRadius: 10,
+		paddingHorizontal: 14,
+		paddingVertical: 11,
+		marginTop: 14,
+	},
+	connectingText: { flex: 1, color: C.ink, fontSize: 13.5, fontWeight: "500" },
 	errorText: { color: C.red, fontSize: 13, lineHeight: 18 },
 	disconnectBtn: {
 		marginTop: 20,
@@ -3268,6 +4826,13 @@ const styles = StyleSheet.create({
 		borderBottomColor: "#5a2020",
 	},
 	skewErrorText: { color: "#f8a8a8", fontSize: 12, lineHeight: 16 },
+	launchEffortNotice: {
+		color: C.muted,
+		backgroundColor: C.surface,
+		paddingHorizontal: 14,
+		paddingVertical: 6,
+		fontSize: 12,
+	},
 	board: { flex: 1 },
 	boardContent: { padding: 16, paddingBottom: 24 },
 	// Centered, width-capped content column (see CONTENT_MAX) — keeps the phone layout
@@ -3281,8 +4846,9 @@ const styles = StyleSheet.create({
 		borderColor: C.line,
 		borderRadius: 8,
 		padding: 12,
-		marginBottom: 8,
 	},
+	// Around a card: clips what its swipe uncovers to the card's corners.
+	cardSwipe: { borderRadius: 8, marginBottom: 8 },
 	// From a box that's asleep or not answering: its board as last seen.
 	cardAway: { opacity: 0.55 },
 	cardTop: { flexDirection: "row", alignItems: "flex-start", gap: 9 },
